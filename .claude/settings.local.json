@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(where python *)",
+      "Bash(where python3 *)",
+      "Bash(\"D:\\\\Program Files\\\\PythonRelative\\\\python.exe\" --version)",
+      "Bash(ls \"D:\\\\Program Files\\\\PythonRelative\" 2>&1)",
+      "Read(//d/Program Files/PythonRelative/**)",
+      "Bash(\"D:\\\\Program Files\\\\PythonRelative\\\\python.exe\" -m pip --version)",
+      "Bash(mkdir -p \"c:\\\\Users\\\\chens\\\\Downloads\\\\CoreCoder-main\\\\CoreCoder-main\\\\.vscode\")",
+      "Bash(\"D:\\\\Program Files\\\\PythonRelative\\\\python.exe\" -m pip install -e \"c:\\\\Users\\\\chens\\\\Downloads\\\\CoreCoder-main\\\\CoreCoder-main[dev]\")",
+      "Bash(pip list *)",
+      "Bash(pip install *)",
+      "Bash(cmd.exe /c \"where python\")",
+      "Bash(cmd.exe /c \"python --version\")",
+      "Bash(python3 -m pip --version)",
+      "Bash(/c/Users/chens/AppData/Local/Microsoft/WindowsApps/python3 --version)"
+    ],
+    "additionalDirectories": [
+      "c:\\Users\\chens\\Downloads\\CoreCoder-main\\CoreCoder-main"
+    ]
+  }
+}

@@ -1,0 +1,3 @@
+Write pytest tests in test_mathops.py for the add, multiply, and divide functions from mathops.py. Cover at least: normal cases for each function, and the zero-division edge case for divide.
+
+After writing the tests, run `python -m pytest test_mathops.py -v` to make sure they all pass.

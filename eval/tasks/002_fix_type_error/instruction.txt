@@ -1,0 +1,1 @@
+Fix calc.py so it correctly adds the two numbers and prints the result as an integer (8). Currently the first argument is passed as a string, causing a TypeError. Find the bug and make the minimal fix needed — change only the incorrect argument.
