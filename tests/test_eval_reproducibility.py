@@ -26,9 +26,14 @@ def make_result(task, attempt, passed, elapsed, score=100, failure_type=None):
         "evaluation_coverage": 50,
         "dimensions": {},
         "elapsed": elapsed,
-        "prompt_tokens": None,
-        "completion_tokens": None,
-        "estimated_cost": None,
+        "metrics_available": True,
+        "trace_complete": True,
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+        "llm_calls": 4,
+        "tool_calls": 8,
+        "estimated_cost": 0.01,
         "output_tail": "",
     }
 
@@ -69,8 +74,10 @@ def test_json_report_contains_metadata_summary_and_attempts(tmp_path):
     save_json_report(path, metadata, results)
     payload = json.loads(path.read_text(encoding="utf-8"))
 
-    assert payload["schema_version"] == "1.0"
-    assert payload["experiment"] == metadata
+    assert payload["schema_version"] == "2.0"
+    assert payload["experiment_metadata"] == metadata
+    assert payload["model"] == "test-model"
+    assert payload["generated_at"]
     assert payload["summary"]["overall"]["success_rate"] == 100
     assert payload["results"][0]["attempt"] == 1
 
