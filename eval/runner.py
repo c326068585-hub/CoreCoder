@@ -94,12 +94,24 @@ def source_version() -> str:
 
 
 def experiment_metadata(model: str, timeout: int, repeats: int) -> dict:
+    thinking_mode = os.getenv("CORECODER_THINKING_MODE") or "provider_default"
+    effort = os.getenv("CORECODER_REASONING_EFFORT") or "provider_default"
+    temperature = float(os.getenv("CORECODER_TEMPERATURE", "0"))
+    # DeepSeek thinking mode ignores sampling parameters (temperature/top_p/
+    # penalties) even when sent: they are recorded as requested but not
+    # effective. Other providers are not assumed to follow this rule.
+    temperature_effective = not (
+        model.startswith("deepseek-") and thinking_mode == "enabled"
+    )
     return {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "model": model,
         "provider": os.getenv("CORECODER_PROVIDER", "openai"),
-        "temperature": float(os.getenv("CORECODER_TEMPERATURE", "0")),
-        "thinking_mode": os.getenv("CORECODER_THINKING_MODE") or "provider_default",
+        "temperature": temperature,
+        "temperature_requested": temperature,
+        "temperature_effective": temperature_effective,
+        "thinking_mode": thinking_mode,
+        "reasoning_effort": effort,
         "max_tokens": int(os.getenv("CORECODER_MAX_TOKENS", "4096")),
         "max_rounds": 50,  # Agent default; not configurable via env
         "timeout_seconds": timeout,

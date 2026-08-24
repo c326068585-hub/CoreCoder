@@ -88,6 +88,7 @@ def main():
         temperature=config.temperature,
         max_tokens=config.max_tokens,
         thinking_mode=config.thinking_mode,
+        reasoning_effort=config.reasoning_effort,
     )
     from .tools import get_all_tools
     tools = get_all_tools()

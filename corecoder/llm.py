@@ -29,11 +29,18 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    # Provider extension (DeepSeek thinking): the reasoning chain text.
+    # Kept out of trace/UI; only stored on the assistant message so a
+    # multi-round tool-call conversation can replay it. Empty for providers
+    # that do not produce it.
+    reasoning_content: str = ""
 
     @property
     def message(self) -> dict:
         """Convert to OpenAI message format for appending to history."""
         msg: dict = {"role": "assistant", "content": self.content or None}
+        if self.reasoning_content:
+            msg["reasoning_content"] = self.reasoning_content
         if self.tool_calls:
             msg["tool_calls"] = [
                 {
@@ -127,6 +134,7 @@ class LLM:
         api_key: str,
         base_url: str | None = None,
         thinking_mode: str | None = None,
+        reasoning_effort: str | None = None,
         **kwargs,
     ):
         self.model = model
@@ -137,6 +145,9 @@ class LLM:
         # Deterministic reasoning mode: None -> provider default (not sent),
         # "enabled"/"disabled" -> sent to the API explicitly.
         self.thinking_mode = thinking_mode
+        # Reasoning effort for thinking mode ("high"/"max"); None -> provider
+        # default. Only sent when thinking is enabled.
+        self.reasoning_effort = reasoning_effort
         # Optional TraceRecorder + agent identity; set by Agent when tracing.
         self.trace = None
         self.trace_agent_id: str | None = None
@@ -219,6 +230,11 @@ class LLM:
         if self.thinking_mode in ("enabled", "disabled"):
             params.setdefault("extra_body", {})
             params["extra_body"]["thinking"] = {"type": self.thinking_mode}
+            # reasoning_effort only makes sense with thinking enabled; never
+            # send it blindly with thinking disabled.
+            effort = getattr(self, "reasoning_effort", None)
+            if self.thinking_mode == "enabled" and effort in ("high", "max"):
+                params["extra_body"]["reasoning_effort"] = effort
         return params
 
     def chat(
@@ -257,6 +273,7 @@ class LLM:
             stream = self._call_with_retry(params, trace_round=trace_round, purpose=purpose)
 
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
         prompt_tok = 0
         completion_tok = 0
@@ -273,6 +290,12 @@ class LLM:
                 continue
             delta = chunk.choices[0].delta
 
+            # accumulate reasoning chain (DeepSeek thinking; optional
+            # provider extension, absent for OpenAI-compatible models)
+            reasoning_delta = getattr(delta, "reasoning_content", None)
+            if reasoning_delta:
+                reasoning_parts.append(reasoning_delta)
+
             # accumulate text
             if delta.content:
                 content_parts.append(delta.content)
@@ -280,7 +303,7 @@ class LLM:
                     on_token(delta.content)
 
             # accumulate tool calls across chunks
-            if delta.tool_calls:
+            if getattr(delta, "tool_calls", None):
                 for tc_delta in delta.tool_calls:
                     idx = tc_delta.index
                     if idx not in tc_map:
@@ -306,10 +329,15 @@ class LLM:
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
 
+        reasoning_content = "".join(reasoning_parts)
         cache_hit, cache_miss = _usage_cache_split(last_usage)
         cost_usd, cost_mode = self._estimate_cost(
             prompt_tok, completion_tok, cache_hit, cache_miss
         )
+        end_metadata = {"tool_call_count": len(parsed)}
+        if reasoning_content:
+            # privacy-first: never record the reasoning text itself
+            end_metadata["reasoning_content_len"] = len(reasoning_content)
         self._trace_record(
             "llm_end",
             round=trace_round or 0,
@@ -322,7 +350,7 @@ class LLM:
             prompt_cache_miss_tokens=cache_miss,
             cost_usd=cost_usd,
             cost_estimation_mode=cost_mode,
-            metadata={"tool_call_count": len(parsed)},
+            metadata=end_metadata,
         )
 
         return LLMResponse(
@@ -330,6 +358,7 @@ class LLM:
             tool_calls=parsed,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
+            reasoning_content=reasoning_content,
         )
 
     def _call_with_retry(self, params: dict, max_retries: int = 3,
@@ -458,6 +487,7 @@ class LiteLLM(LLM):
         stream = self._call_with_retry(params, trace_round=trace_round, purpose=purpose)
 
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tc_map: dict[int, dict] = {}
         prompt_tok = 0
         completion_tok = 0
@@ -473,6 +503,10 @@ class LiteLLM(LLM):
             if not getattr(chunk, "choices", None):
                 continue
             delta = chunk.choices[0].delta
+
+            reasoning_delta = getattr(delta, "reasoning_content", None)
+            if reasoning_delta:
+                reasoning_parts.append(reasoning_delta)
 
             if getattr(delta, "content", None):
                 content_parts.append(delta.content)
@@ -504,10 +538,15 @@ class LiteLLM(LLM):
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
 
+        reasoning_content = "".join(reasoning_parts)
         cache_hit, cache_miss = _usage_cache_split(last_usage)
         cost_usd, cost_mode = self._estimate_cost(
             prompt_tok, completion_tok, cache_hit, cache_miss
         )
+        end_metadata = {"tool_call_count": len(parsed)}
+        if reasoning_content:
+            # privacy-first: never record the reasoning text itself
+            end_metadata["reasoning_content_len"] = len(reasoning_content)
         self._trace_record(
             "llm_end",
             round=trace_round or 0,
@@ -520,7 +559,7 @@ class LiteLLM(LLM):
             prompt_cache_miss_tokens=cache_miss,
             cost_usd=cost_usd,
             cost_estimation_mode=cost_mode,
-            metadata={"tool_call_count": len(parsed)},
+            metadata=end_metadata,
         )
 
         return LLMResponse(
@@ -528,6 +567,7 @@ class LiteLLM(LLM):
             tool_calls=parsed,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
+            reasoning_content=reasoning_content,
         )
 
     def _call_with_retry(self, params: dict, max_retries: int = 3,
