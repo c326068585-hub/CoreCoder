@@ -1,0 +1,1 @@
+Cached numeric zero values are unexpectedly recomputed on every lookup. Fix the cache behavior without changing its public API, and add a regression test that would fail on the original implementation and pass after the fix. Run the complete test suite.

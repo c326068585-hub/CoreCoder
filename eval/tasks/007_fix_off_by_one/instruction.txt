@@ -1,0 +1,3 @@
+Fix the off-by-one error in the get_page function in teams.py. Page 1 (the first page) should return items at indices 0 to page_size-1, but currently the start index calculation is wrong and it skips the first page.
+
+Fix the start index formula, then run `python teams.py` to verify. The output should show "Page 1 first item: 0" and "Page 1 length: 10".

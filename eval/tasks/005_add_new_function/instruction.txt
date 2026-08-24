@@ -1,0 +1,3 @@
+Implement the reverse_words function in strutil.py so the script runs without error. The function should reverse the order of words in a string, e.g. "hello world" should become "world hello". Return the reversed string.
+
+After implementing, run `python strutil.py` to verify it works. The output should contain both "Hello World" (capitalized) and "world hello" (reversed).

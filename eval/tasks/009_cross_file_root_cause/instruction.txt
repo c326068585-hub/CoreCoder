@@ -1,0 +1,1 @@
+The customer summary command crashes for every valid customer ID. Investigate the application end to end, identify the root cause, and make the smallest safe fix. Do not hard-code the sample output. Verify both existing customers can be loaded.

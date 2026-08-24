@@ -1,0 +1,1 @@
+Fix the broken import in main.py. The code imports a function called "halper" from utils.py, but the actual function has a slightly different name. Find the correct function name in utils.py and fix the import in main.py. The script should print "Hello, World!" when you run `python main.py`.

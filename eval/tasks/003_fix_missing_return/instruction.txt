@@ -1,0 +1,1 @@
+Fix the bug in score.py. The calculate_average function computes the result but doesn't return it, so it always returns None. Add the missing keyword so the function returns the computed average. Run the script to verify it prints "Average: 90.0".

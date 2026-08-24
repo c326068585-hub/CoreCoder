@@ -1,0 +1,3 @@
+Fix the configuration bug in config.py. The settings dictionary has a key named "debug_mode" but the code reads it using a different key name "debug", so debug mode always shows as OFF even though it's set to True.
+
+Find the wrong key name and fix it, then run `python config.py` to verify it prints "Debug mode: ON".

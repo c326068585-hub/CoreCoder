@@ -1,0 +1,3 @@
+Move the format_price function from main.py into utils.py. Then add an import statement in main.py to import format_price from utils. The script should still run correctly after the refactor and print three formatted prices.
+
+Run `python main.py` to verify.

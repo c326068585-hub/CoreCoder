@@ -1,0 +1,1 @@
+Some customers who disabled email notifications still receive shipping emails, while customers who left email enabled do not. Diagnose the business behavior without assuming which module is responsible, fix it, and preserve the existing order-shipping interface.

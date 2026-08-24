@@ -1,0 +1,1 @@
+Refactor the reporting module so formatting responsibilities live in a separate formatters module. Existing callers that import format_currency and format_date directly from reporting must continue to work unchanged. Preserve report output and avoid duplicating the formatting implementations.

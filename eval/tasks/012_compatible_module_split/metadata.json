@@ -1,0 +1,1 @@
+{"difficulty":"advanced","capabilities":["module_refactoring","backward_compatibility","multi_file_change"],"requires_new_tests":false,"timeout_seconds":300}

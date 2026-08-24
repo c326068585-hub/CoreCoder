@@ -1,0 +1,1 @@
+Gold members report that larger carts receive the wrong final total even though checkout completes without an exception. Investigate the pricing behavior and fix the underlying calculation. Preserve the public checkout API and verify non-member pricing is unchanged.
