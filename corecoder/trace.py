@@ -165,7 +165,10 @@ class TraceEvent:
     latency_ms: float | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    prompt_cache_hit_tokens: int | None = None
+    prompt_cache_miss_tokens: int | None = None
     cost_usd: float | None = None
+    cost_estimation_mode: str | None = None
     tool_call_id: str | None = None
     tool_name: str | None = None
     tool_args_hash: str | None = None
@@ -198,7 +201,10 @@ class TraceEvent:
             "latency_ms",
             "prompt_tokens",
             "completion_tokens",
+            "prompt_cache_hit_tokens",
+            "prompt_cache_miss_tokens",
             "cost_usd",
+            "cost_estimation_mode",
             "tool_call_id",
             "tool_name",
             "tool_args_hash",
@@ -296,7 +302,10 @@ class TraceRecorder:
         latency_ms: float | None = None,
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
+        prompt_cache_hit_tokens: int | None = None,
+        prompt_cache_miss_tokens: int | None = None,
         cost_usd: float | None = None,
+        cost_estimation_mode: str | None = None,
         tool_call_id: str | None = None,
         tool_name: str | None = None,
         tool_args_hash: str | None = None,
@@ -331,7 +340,10 @@ class TraceRecorder:
                     latency_ms=latency_ms,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
+                    prompt_cache_hit_tokens=prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens=prompt_cache_miss_tokens,
                     cost_usd=cost_usd,
+                    cost_estimation_mode=cost_estimation_mode,
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     tool_args_hash=tool_args_hash,
@@ -416,7 +428,11 @@ def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
         "prompt_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,
+        "prompt_cache_hit_tokens": None,
+        "prompt_cache_miss_tokens": None,
+        "cache_hit_rate": None,
         "estimated_cost": None,
+        "cost_estimation_mode": "unavailable",
         "llm_latency_ms": None,
         "tool_latency_ms": None,
         "retry_count": None,
@@ -430,6 +446,29 @@ def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
         "trace_id_conflict": False,
         "malformed_lines": malformed,
     }
+
+
+def _cache_hit_rate(hit_tokens: int, miss_tokens: int) -> float | None:
+    """Cache hit rate over total input tokens; None when denominator is 0."""
+    total = hit_tokens + miss_tokens
+    if total <= 0:
+        return None
+    return round(hit_tokens / total, 4)
+
+
+def _merge_cost_modes(modes: set[str]) -> str:
+    """Merge per-call cost estimation modes into one task-level mode.
+
+    All calls exact -> "exact"; anything partially computable -> "upper_bound";
+    nothing computable -> "unavailable". Unknown never becomes exact.
+    """
+    if not modes:
+        return "unavailable"
+    if modes == {"exact"}:
+        return "exact"
+    if modes == {"unavailable"}:
+        return "unavailable"
+    return "upper_bound"
 
 
 def summarize_trace(path: str | Path) -> dict:
@@ -497,8 +536,11 @@ def summarize_trace(path: str | Path) -> dict:
     tool_calls = 0
     prompt_tokens = 0
     completion_tokens = 0
+    prompt_cache_hit_tokens = 0
+    prompt_cache_miss_tokens = 0
     cost_total = 0.0
     cost_known = False
+    cost_modes: set[str] = set()
     llm_latency = 0.0
     tool_latency = 0.0
     retry_count = 0
@@ -522,10 +564,15 @@ def summarize_trace(path: str | Path) -> dict:
                 summary_llm_calls += 1
             prompt_tokens += int(ev.get("prompt_tokens") or 0)
             completion_tokens += int(ev.get("completion_tokens") or 0)
+            prompt_cache_hit_tokens += int(ev.get("prompt_cache_hit_tokens") or 0)
+            prompt_cache_miss_tokens += int(ev.get("prompt_cache_miss_tokens") or 0)
             cost = ev.get("cost_usd")
             if cost is not None:
                 cost_total += float(cost)
                 cost_known = True
+            mode = ev.get("cost_estimation_mode")
+            if mode is not None:
+                cost_modes.add(mode)
             llm_latency += float(ev.get("latency_ms") or 0.0)
         elif event == "tool_end":
             tool_calls += 1
@@ -575,7 +622,13 @@ def summarize_trace(path: str | Path) -> dict:
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
+        "prompt_cache_miss_tokens": prompt_cache_miss_tokens,
+        "cache_hit_rate": _cache_hit_rate(
+            prompt_cache_hit_tokens, prompt_cache_miss_tokens
+        ),
         "estimated_cost": round(cost_total, 6) if cost_known else None,
+        "cost_estimation_mode": _merge_cost_modes(cost_modes),
         "llm_latency_ms": round(llm_latency, 1),
         "tool_latency_ms": round(tool_latency, 1),
         "retry_count": retry_count,

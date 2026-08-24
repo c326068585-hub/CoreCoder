@@ -49,7 +49,15 @@ class LLMResponse:
         return msg
 
 
-# pricing per million tokens: (input, output)
+# Pricing per million tokens.
+#
+# Legacy flat models: tuple (input, output) — input is charged at full rate,
+# so any cost derived from it is an UPPER bound when cache discounts exist.
+#
+# Cache-aware models (DeepSeek V4 family): dict with three rates
+#   {"input_cache_hit": $/M, "input_cache_miss": $/M, "output": $/M}
+# When the provider reports a cache split, the exact cost is
+#   hit*rate_hit + miss*rate_miss + completion*rate_output.
 # sources: openai.com/api/pricing, api-docs.deepseek.com, platform.claude.com,
 #          platform.moonshot.ai, alibabacloud.com/help/en/model-studio
 _PRICING = {
@@ -67,6 +75,17 @@ _PRICING = {
     # DeepSeek
     "deepseek-chat": (0.27, 1.10),
     "deepseek-reasoner": (0.55, 2.19),
+    # DeepSeek V4 (cache-aware; rates from api-docs.deepseek.com)
+    "deepseek-v4-flash": {
+        "input_cache_hit": 0.0028,
+        "input_cache_miss": 0.14,
+        "output": 0.28,
+    },
+    "deepseek-v4-pro": {
+        "input_cache_hit": 0.003625,
+        "input_cache_miss": 0.435,
+        "output": 0.87,
+    },
     # Anthropic Claude
     "claude-opus-4-6": (5, 25),
     "claude-sonnet-4-6": (3, 15),
@@ -80,12 +99,34 @@ _PRICING = {
 }
 
 
+def _usage_cache_split(usage) -> tuple[int | None, int | None]:
+    """Extract (cache_hit_tokens, cache_miss_tokens) from a usage object.
+
+    OpenAI-compatible providers (including DeepSeek's OpenAI endpoint) expose
+    ``usage.prompt_tokens_details.cached_tokens``. cache_hit = cached_tokens,
+    cache_miss = prompt_tokens - cached_tokens. Missing fields -> (None, None);
+    never fabricate 0.
+    """
+    if usage is None:
+        return None, None
+    cached = getattr(
+        getattr(usage, "prompt_tokens_details", None), "cached_tokens", None
+    )
+    if cached is None:
+        return None, None
+    prompt = getattr(usage, "prompt_tokens", None)
+    if not isinstance(cached, int) or prompt is None:
+        return None, None
+    return cached, max(prompt - cached, 0)
+
+
 class LLM:
     def __init__(
         self,
         model: str,
         api_key: str,
         base_url: str | None = None,
+        thinking_mode: str | None = None,
         **kwargs,
     ):
         self.model = model
@@ -93,6 +134,9 @@ class LLM:
         self.extra = kwargs  # temperature, max_tokens, etc.
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
+        # Deterministic reasoning mode: None -> provider default (not sent),
+        # "enabled"/"disabled" -> sent to the API explicitly.
+        self.thinking_mode = thinking_mode
         # Optional TraceRecorder + agent identity; set by Agent when tracing.
         self.trace = None
         self.trace_agent_id: str | None = None
@@ -113,22 +157,69 @@ class LLM:
                 **fields,
             )
 
-    def _estimate_cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
-        """Per-call cost estimate in USD. None when model is not in the pricing table."""
+    def _estimate_cost(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cache_hit: int | None = None,
+        cache_miss: int | None = None,
+    ) -> tuple[float | None, str]:
+        """Per-call cost estimate and its estimation mode.
+
+        Returns (cost_usd, mode) where mode is:
+          - "exact"       cache split was reported and used
+          - "upper_bound" no cache split (all input charged at miss/full rate)
+          - "unavailable" model not in the pricing table
+        """
         pricing = _PRICING.get(self.model)
         if not pricing:
-            return None
-        input_rate, output_rate = pricing
-        return round(
-            prompt_tokens * input_rate / 1_000_000
-            + completion_tokens * output_rate / 1_000_000,
-            6,
+            return None, "unavailable"
+        if isinstance(pricing, tuple):
+            # legacy flat pricing: input at full rate -> upper bound
+            input_rate, output_rate = pricing
+            cost = (
+                prompt_tokens * input_rate / 1_000_000
+                + completion_tokens * output_rate / 1_000_000
+            )
+            return round(cost, 6), "upper_bound"
+        if cache_hit is not None and cache_miss is not None:
+            cost = (
+                cache_hit * pricing["input_cache_hit"] / 1_000_000
+                + cache_miss * pricing["input_cache_miss"] / 1_000_000
+                + completion_tokens * pricing["output"] / 1_000_000
+            )
+            return round(cost, 6), "exact"
+        # cache-aware model but no split reported: charge all input at miss
+        cost = (
+            prompt_tokens * pricing["input_cache_miss"] / 1_000_000
+            + completion_tokens * pricing["output"] / 1_000_000
         )
+        return round(cost, 6), "upper_bound"
 
     @property
     def estimated_cost(self) -> float | None:
         """Rough cost estimate in USD. Returns None if model not in pricing table."""
-        return self._estimate_cost(self.total_prompt_tokens, self.total_completion_tokens)
+        cost, _mode = self._estimate_cost(
+            self.total_prompt_tokens, self.total_completion_tokens
+        )
+        return cost
+
+    def _request_params(self, messages: list[dict], tools: list[dict] | None) -> dict:
+        """Build the API params for one chat call."""
+        params: dict = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            **self.extra,
+        }
+        if tools:
+            params["tools"] = tools
+        # Deterministic reasoning mode: only send when explicitly configured,
+        # otherwise the provider default applies (and is recorded as such).
+        if self.thinking_mode in ("enabled", "disabled"):
+            params.setdefault("extra_body", {})
+            params["extra_body"]["thinking"] = {"type": self.thinking_mode}
+        return params
 
     def chat(
         self,
@@ -155,14 +246,7 @@ class LLM:
             },
         )
 
-        params: dict = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,
-            **self.extra,
-        }
-        if tools:
-            params["tools"] = tools
+        params = self._request_params(messages, tools)
 
         # stream_options is an OpenAI extension; not all providers support it
         try:
@@ -176,12 +260,14 @@ class LLM:
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
         prompt_tok = 0
         completion_tok = 0
+        last_usage = None
 
         for chunk in stream:
             # usage info comes in the final chunk
             if chunk.usage:
                 prompt_tok = chunk.usage.prompt_tokens
                 completion_tok = chunk.usage.completion_tokens
+                last_usage = chunk.usage
 
             if not chunk.choices:
                 continue
@@ -220,6 +306,10 @@ class LLM:
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
 
+        cache_hit, cache_miss = _usage_cache_split(last_usage)
+        cost_usd, cost_mode = self._estimate_cost(
+            prompt_tok, completion_tok, cache_hit, cache_miss
+        )
         self._trace_record(
             "llm_end",
             round=trace_round or 0,
@@ -228,7 +318,10 @@ class LLM:
             latency_ms=(time.monotonic() - started_at) * 1000,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
-            cost_usd=self._estimate_cost(prompt_tok, completion_tok),
+            prompt_cache_hit_tokens=cache_hit,
+            prompt_cache_miss_tokens=cache_miss,
+            cost_usd=cost_usd,
+            cost_estimation_mode=cost_mode,
             metadata={"tool_call_count": len(parsed)},
         )
 
@@ -328,6 +421,8 @@ class LiteLLM(LLM):
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
+        # Deterministic reasoning mode: None -> provider default.
+        self.thinking_mode = kwargs.pop("thinking_mode", None)
         self.extra = kwargs
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
@@ -358,14 +453,7 @@ class LiteLLM(LLM):
             },
         )
 
-        params: dict = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,
-            **self.extra,
-        }
-        if tools:
-            params["tools"] = tools
+        params = self._request_params(messages, tools)
 
         stream = self._call_with_retry(params, trace_round=trace_round, purpose=purpose)
 
@@ -373,12 +461,14 @@ class LiteLLM(LLM):
         tc_map: dict[int, dict] = {}
         prompt_tok = 0
         completion_tok = 0
+        last_usage = None
 
         for chunk in stream:
             usage = getattr(chunk, "usage", None)
             if usage:
                 prompt_tok = getattr(usage, "prompt_tokens", 0) or 0
                 completion_tok = getattr(usage, "completion_tokens", 0) or 0
+                last_usage = usage
 
             if not getattr(chunk, "choices", None):
                 continue
@@ -414,6 +504,10 @@ class LiteLLM(LLM):
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
 
+        cache_hit, cache_miss = _usage_cache_split(last_usage)
+        cost_usd, cost_mode = self._estimate_cost(
+            prompt_tok, completion_tok, cache_hit, cache_miss
+        )
         self._trace_record(
             "llm_end",
             round=trace_round or 0,
@@ -422,7 +516,10 @@ class LiteLLM(LLM):
             latency_ms=(time.monotonic() - started_at) * 1000,
             prompt_tokens=prompt_tok,
             completion_tokens=completion_tok,
-            cost_usd=self._estimate_cost(prompt_tok, completion_tok),
+            prompt_cache_hit_tokens=cache_hit,
+            prompt_cache_miss_tokens=cache_miss,
+            cost_usd=cost_usd,
+            cost_estimation_mode=cost_mode,
             metadata={"tool_call_count": len(parsed)},
         )
 

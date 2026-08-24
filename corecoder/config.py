@@ -33,6 +33,10 @@ class Config:
     temperature: float = 0.0
     max_context_tokens: int = 128_000
     provider: str = "openai"
+    # Deterministic reasoning mode: None -> provider default (not sent to the
+    # API); "enabled"/"disabled" -> sent explicitly. Set via
+    # CORECODER_THINKING_MODE.
+    thinking_mode: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -45,6 +49,9 @@ class Config:
             or os.getenv("DEEPSEEK_API_KEY")
             or ""
         )
+        thinking = os.getenv("CORECODER_THINKING_MODE")
+        if thinking not in (None, "enabled", "disabled"):
+            thinking = None
         return cls(
             model=os.getenv("CORECODER_MODEL", "gpt-4o"),
             api_key=api_key,
@@ -53,4 +60,5 @@ class Config:
             temperature=float(os.getenv("CORECODER_TEMPERATURE", "0")),
             max_context_tokens=int(os.getenv("CORECODER_MAX_CONTEXT", "128000")),
             provider=os.getenv("CORECODER_PROVIDER", "openai"),
+            thinking_mode=thinking,
         )

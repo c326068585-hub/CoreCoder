@@ -99,9 +99,12 @@ def experiment_metadata(model: str, timeout: int, repeats: int) -> dict:
         "model": model,
         "provider": os.getenv("CORECODER_PROVIDER", "openai"),
         "temperature": float(os.getenv("CORECODER_TEMPERATURE", "0")),
+        "thinking_mode": os.getenv("CORECODER_THINKING_MODE") or "provider_default",
         "max_tokens": int(os.getenv("CORECODER_MAX_TOKENS", "4096")),
+        "max_rounds": 50,  # Agent default; not configurable via env
         "timeout_seconds": timeout,
         "repeats": repeats,
+        "commit_sha": source_version(),
         "source_version": source_version(),
         "python_version": platform.python_version(),
         "platform": platform.platform(),
@@ -154,7 +157,11 @@ def _no_trace_metrics() -> dict:
         "prompt_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,
+        "prompt_cache_hit_tokens": None,
+        "prompt_cache_miss_tokens": None,
+        "cache_hit_rate": None,
         "estimated_cost": None,
+        "cost_estimation_mode": "unavailable",
         "llm_latency_ms": None,
         "tool_latency_ms": None,
         "retry_count": None,
@@ -192,7 +199,11 @@ def _read_trace_metrics(trace_path: Path) -> dict:
         "prompt_tokens": s["prompt_tokens"],
         "completion_tokens": s["completion_tokens"],
         "total_tokens": s["total_tokens"],
+        "prompt_cache_hit_tokens": s["prompt_cache_hit_tokens"],
+        "prompt_cache_miss_tokens": s["prompt_cache_miss_tokens"],
+        "cache_hit_rate": s["cache_hit_rate"],
         "estimated_cost": s["estimated_cost"],
+        "cost_estimation_mode": s["cost_estimation_mode"],
         "llm_latency_ms": s["llm_latency_ms"],
         "tool_latency_ms": s["tool_latency_ms"],
         "retry_count": s["retry_count"],
@@ -373,6 +384,20 @@ def summarize(results: list[dict]) -> dict:
             float(item["total_tokens"]) for item in items
             if item.get("metrics_available") and item.get("total_tokens") is not None
         ]
+        hit_tokens = sum(
+            float(item["prompt_cache_hit_tokens"]) for item in items
+            if item.get("metrics_available") and item.get("prompt_cache_hit_tokens") is not None
+        )
+        miss_tokens = sum(
+            float(item["prompt_cache_miss_tokens"]) for item in items
+            if item.get("metrics_available") and item.get("prompt_cache_miss_tokens") is not None
+        )
+        cost_known_attempts = sum(
+            1 for item in items
+            if item.get("metrics_available")
+            and item.get("estimated_cost") is not None
+        )
+        cache_total = hit_tokens + miss_tokens
         return {
             "attempts": len(items),
             "passed": sum(item["passed"] for item in items),
@@ -394,6 +419,10 @@ def summarize(results: list[dict]) -> dict:
             "median_total_tokens": percentile(tokens, 50),
             "avg_estimated_cost": _average(items, "estimated_cost"),
             "total_estimated_cost": _sum_available(items, "estimated_cost"),
+            "cache_hit_rate": (
+                round(hit_tokens / cache_total, 4) if cache_total > 0 else None
+            ),
+            "cost_coverage": round(cost_known_attempts / available, 4) if available else None,
             "avg_llm_calls": _average(items, "llm_calls"),
             "avg_reasoning_llm_calls": _average(items, "reasoning_llm_calls"),
             "avg_summary_llm_calls": _average(items, "summary_llm_calls"),
@@ -518,7 +547,8 @@ def report_markdown(results: list[dict], model: str | None = None) -> str:
         ("Complete Trace Rate", _fmt(overall["complete_trace_rate"], "%")),
         ("Average Latency (s)", _fmt(overall["avg_elapsed"], "", 1)),
         ("Average Tokens", _fmt(overall["avg_total_tokens"])),
-        ("Total Cost (USD)", _fmt(overall["total_estimated_cost"])),
+        ("Total Cost (USD)", _fmt(overall["total_estimated_cost"], "", 6)),
+        ("Cost Coverage", _fmt(overall["cost_coverage"])),
         ("Average LLM Calls", _fmt(overall["avg_llm_calls"])),
         ("Average Tool Calls", _fmt(overall["avg_tool_calls"])),
     ]
@@ -533,7 +563,7 @@ def report_markdown(results: list[dict], model: str | None = None) -> str:
         lines.append(
             f"| {task} | {t['attempts']} | {_fmt(t['success_rate'] * 100, '%')} "
             f"| {_fmt(t['average_score'], '/100')} | {_fmt(t['average_elapsed'], '', 1)} "
-            f"| {_fmt(t['average_tokens'])} | {_fmt(t['average_cost'])} "
+            f"| {_fmt(t['average_tokens'])} | {_fmt(t['average_cost'], '', 6)} "
             f"| {_fmt(t['average_llm_calls'])} | {_fmt(t['average_tool_calls'])} "
             f"| {trace_label} |"
         )
@@ -545,7 +575,7 @@ def report_markdown(results: list[dict], model: str | None = None) -> str:
         lines.append(
             f"| {name} | {m['attempts']} | {_fmt(m['success_rate'], '%')} "
             f"| {_fmt(m['average_score'])} | {_fmt(m['avg_elapsed'], '', 1)} "
-            f"| {_fmt(m['avg_total_tokens'])} | {_fmt(m['avg_estimated_cost'])} "
+            f"| {_fmt(m['avg_total_tokens'])} | {_fmt(m['avg_estimated_cost'], '', 6)} "
             f"| {_fmt(m['avg_tool_calls'])} |"
         )
 
@@ -556,7 +586,7 @@ def report_markdown(results: list[dict], model: str | None = None) -> str:
         lines.append(
             f"| {name} | {m['attempts']} | {_fmt(m['success_rate'], '%')} "
             f"| {_fmt(m['average_score'])} | {_fmt(m['avg_elapsed'], '', 1)} "
-            f"| {_fmt(m['avg_total_tokens'])} | {_fmt(m['avg_estimated_cost'])} "
+            f"| {_fmt(m['avg_total_tokens'])} | {_fmt(m['avg_estimated_cost'], '', 6)} "
             f"| {_fmt(m['avg_tool_calls'])} |"
         )
 

@@ -87,6 +87,7 @@ def main():
         base_url=config.base_url,
         temperature=config.temperature,
         max_tokens=config.max_tokens,
+        thinking_mode=config.thinking_mode,
     )
     from .tools import get_all_tools
     tools = get_all_tools()

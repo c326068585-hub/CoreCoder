@@ -21,3 +21,6 @@ traces/
 # local machine-private config (contains absolute paths / user directories)
 .claude/
 .vscode/
+
+# benchmark run artifacts (json/md reports) stay local, never committed
+eval/results/
