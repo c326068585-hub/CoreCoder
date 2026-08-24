@@ -93,8 +93,25 @@ class LLM:
         self.extra = kwargs  # temperature, max_tokens, etc.
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
-        # Optional TraceRecorder; set by Agent when tracing is enabled.
+        # Optional TraceRecorder + agent identity; set by Agent when tracing.
         self.trace = None
+        self.trace_agent_id: str | None = None
+        self.trace_parent_agent_id: str | None = None
+        self.trace_parent_tool_call_id: str | None = None
+
+    def _trace_record(self, event: str, *, round: int = 0, purpose: str | None = None,
+                      **fields) -> None:
+        """Record an event tagged with this LLM's agent identity, if tracing."""
+        if self.trace is not None:
+            self.trace.record(
+                event,
+                round=round or 0,
+                purpose=purpose,
+                agent_id=self.trace_agent_id,
+                parent_agent_id=self.trace_parent_agent_id,
+                parent_tool_call_id=self.trace_parent_tool_call_id,
+                **fields,
+            )
 
     def _estimate_cost(self, prompt_tokens: int, completion_tokens: int) -> float | None:
         """Per-call cost estimate in USD. None when model is not in the pricing table."""
@@ -119,19 +136,24 @@ class LLM:
         tools: list[dict] | None = None,
         on_token=None,
         trace_round: int | None = None,
+        purpose: str | None = None,
     ) -> LLMResponse:   
-        """Send messages, stream back response, handle tool calls."""
+        """Send messages, stream back response, handle tool calls.
+
+        ``purpose`` classifies the call (e.g. "agent_reasoning" vs
+        "context_summary") in the trace.
+        """
         started_at = time.monotonic()
-        if self.trace is not None:
-            self.trace.record(
-                "llm_start",
-                round=trace_round or 0,
-                model=self.model,
-                metadata={
-                    "messages": len(messages),
-                    "tools": len(tools) if tools else 0,
-                },
-            )
+        self._trace_record(
+            "llm_start",
+            round=trace_round or 0,
+            purpose=purpose,
+            model=self.model,
+            metadata={
+                "messages": len(messages),
+                "tools": len(tools) if tools else 0,
+            },
+        )
 
         params: dict = {
             "model": self.model,
@@ -145,10 +167,10 @@ class LLM:
         # stream_options is an OpenAI extension; not all providers support it
         try:
             params["stream_options"] = {"include_usage": True}
-            stream = self._call_with_retry(params, trace_round=trace_round)
+            stream = self._call_with_retry(params, trace_round=trace_round, purpose=purpose)
         except Exception:
             params.pop("stream_options", None)
-            stream = self._call_with_retry(params, trace_round=trace_round)
+            stream = self._call_with_retry(params, trace_round=trace_round, purpose=purpose)
 
         content_parts: list[str] = []
         tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
@@ -198,17 +220,17 @@ class LLM:
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
 
-        if self.trace is not None:
-            self.trace.record(
-                "llm_end",
-                round=trace_round or 0,
-                model=self.model,
-                latency_ms=(time.monotonic() - started_at) * 1000,
-                prompt_tokens=prompt_tok,
-                completion_tokens=completion_tok,
-                cost_usd=self._estimate_cost(prompt_tok, completion_tok),
-                metadata={"tool_call_count": len(parsed)},
-            )
+        self._trace_record(
+            "llm_end",
+            round=trace_round or 0,
+            purpose=purpose,
+            model=self.model,
+            latency_ms=(time.monotonic() - started_at) * 1000,
+            prompt_tokens=prompt_tok,
+            completion_tokens=completion_tok,
+            cost_usd=self._estimate_cost(prompt_tok, completion_tok),
+            metadata={"tool_call_count": len(parsed)},
+        )
 
         return LLMResponse(
             content="".join(content_parts),
@@ -218,7 +240,8 @@ class LLM:
         )
 
     def _call_with_retry(self, params: dict, max_retries: int = 3,
-                         trace_round: int | None = None):
+                         trace_round: int | None = None,
+                         purpose: str | None = None):
         """Retry on transient errors with exponential backoff."""
         for attempt in range(max_retries):
             try:
@@ -227,7 +250,7 @@ class LLM:
                 if attempt == max_retries - 1:
                     raise
                 self._record_retry(
-                    attempt, max_retries, _retry_category(e), trace_round
+                    attempt, max_retries, _retry_category(e), trace_round, purpose
                 )
                 wait = 2 ** attempt
                 time.sleep(wait)
@@ -235,7 +258,7 @@ class LLM:
                 # 5xx = server error, retry; 4xx = client error, don't
                 if e.status_code and e.status_code >= 500 and attempt < max_retries - 1:
                     self._record_retry(
-                        attempt, max_retries, "server_error", trace_round
+                        attempt, max_retries, "server_error", trace_round, purpose
                     )
                     time.sleep(2 ** attempt)
                 else:
@@ -247,16 +270,17 @@ class LLM:
         max_retries: int,
         category: str,
         trace_round: int | None,
+        purpose: str | None,
     ) -> None:
         """Record an llm_retry event; a no-op when tracing is disabled."""
-        if self.trace is not None:
-            self.trace.record(
-                "llm_retry",
-                round=trace_round or 0,
-                model=self.model,
-                status=category,
-                metadata={"attempt": attempt + 1, "max_retries": max_retries},
-            )
+        self._trace_record(
+            "llm_retry",
+            round=trace_round or 0,
+            purpose=purpose,
+            model=self.model,
+            status=category,
+            metadata={"attempt": attempt + 1, "max_retries": max_retries},
+        )
 
 
 def _retry_category(exc) -> str:
@@ -307,8 +331,11 @@ class LiteLLM(LLM):
         self.extra = kwargs
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
-        # Optional TraceRecorder; set by Agent when tracing is enabled.
+        # Optional TraceRecorder + agent identity; set by Agent when tracing.
         self.trace = None
+        self.trace_agent_id: str | None = None
+        self.trace_parent_agent_id: str | None = None
+        self.trace_parent_tool_call_id: str | None = None
 
     def chat(
         self,
@@ -316,19 +343,20 @@ class LiteLLM(LLM):
         tools: list[dict] | None = None,
         on_token=None,
         trace_round: int | None = None,
+        purpose: str | None = None,
     ) -> LLMResponse:
         """Send messages via litellm, stream back response, handle tool calls."""
         started_at = time.monotonic()
-        if self.trace is not None:
-            self.trace.record(
-                "llm_start",
-                round=trace_round or 0,
-                model=self.model,
-                metadata={
-                    "messages": len(messages),
-                    "tools": len(tools) if tools else 0,
-                },
-            )
+        self._trace_record(
+            "llm_start",
+            round=trace_round or 0,
+            purpose=purpose,
+            model=self.model,
+            metadata={
+                "messages": len(messages),
+                "tools": len(tools) if tools else 0,
+            },
+        )
 
         params: dict = {
             "model": self.model,
@@ -339,7 +367,7 @@ class LiteLLM(LLM):
         if tools:
             params["tools"] = tools
 
-        stream = self._call_with_retry(params, trace_round=trace_round)
+        stream = self._call_with_retry(params, trace_round=trace_round, purpose=purpose)
 
         content_parts: list[str] = []
         tc_map: dict[int, dict] = {}
@@ -386,17 +414,17 @@ class LiteLLM(LLM):
         self.total_prompt_tokens += prompt_tok
         self.total_completion_tokens += completion_tok
 
-        if self.trace is not None:
-            self.trace.record(
-                "llm_end",
-                round=trace_round or 0,
-                model=self.model,
-                latency_ms=(time.monotonic() - started_at) * 1000,
-                prompt_tokens=prompt_tok,
-                completion_tokens=completion_tok,
-                cost_usd=self._estimate_cost(prompt_tok, completion_tok),
-                metadata={"tool_call_count": len(parsed)},
-            )
+        self._trace_record(
+            "llm_end",
+            round=trace_round or 0,
+            purpose=purpose,
+            model=self.model,
+            latency_ms=(time.monotonic() - started_at) * 1000,
+            prompt_tokens=prompt_tok,
+            completion_tokens=completion_tok,
+            cost_usd=self._estimate_cost(prompt_tok, completion_tok),
+            metadata={"tool_call_count": len(parsed)},
+        )
 
         return LLMResponse(
             content="".join(content_parts),
@@ -406,7 +434,8 @@ class LiteLLM(LLM):
         )
 
     def _call_with_retry(self, params: dict, max_retries: int = 3,
-                         trace_round: int | None = None):
+                         trace_round: int | None = None,
+                         purpose: str | None = None):
         """Retry on transient errors with exponential backoff via litellm."""
         import litellm
 
@@ -432,6 +461,7 @@ class LiteLLM(LLM):
                         max_retries,
                         _lite_retry_category(err, is_transient, is_server),
                         trace_round,
+                        purpose,
                     )
                     time.sleep(2 ** attempt)
                 else:

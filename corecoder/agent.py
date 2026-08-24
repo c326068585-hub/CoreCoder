@@ -12,17 +12,28 @@ which means it's done working and ready to report back.
 import concurrent.futures
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from .llm import LLM
 from .tools import ALL_TOOLS
-from .tools.base import ConcurrencyMode, Tool
+from .tools.base import (
+    ConcurrencyMode,
+    Tool,
+    active_tool_call,
+    get_active_tool_call_id,
+)
 from .tools.context import ToolContext
 from .tools.agent import AgentTool
 from .prompt import system_prompt
 from .context import ContextManager
 from .approval import ApprovalRequest, ApprovalRequired
-from .trace import TraceRecorder, TraceRedactor, classify_tool_result
+from .trace import (
+    TraceRecorder,
+    TraceRedactor,
+    classify_tool_result,
+    safe_tool_metadata,
+)
 
 
 @dataclass(frozen=True)
@@ -74,13 +85,27 @@ class Agent:
         approval_handler: Callable[[ApprovalRequest], bool] | None = None,
         tool_context: ToolContext | None = None,
         trace: TraceRecorder | None = None,
+        agent_id: str | None = None,
+        parent_agent_id: str | None = None,
+        parent_tool_call_id: str | None = None,
     ):
         self.llm = llm
         # Tracing is configured exclusively through the Agent; a disabled
         # recorder is a no-op, so existing callers are unaffected.
         self.trace = trace or TraceRecorder.null()
+        # Trace identity: the main agent is "main"; sub-agents get an
+        # auto-generated "sub_xxxx" id unless one is supplied explicitly.
+        if agent_id is None:
+            agent_id = "main" if parent_agent_id is None else f"sub_{uuid.uuid4().hex[:4]}"
+        self.agent_id = agent_id
+        self.parent_agent_id = parent_agent_id
+        self.parent_tool_call_id = parent_tool_call_id
         if hasattr(self.llm, "trace"):
             self.llm.trace = self.trace
+        if hasattr(self.llm, "trace_agent_id"):
+            self.llm.trace_agent_id = self.agent_id
+            self.llm.trace_parent_agent_id = self.parent_agent_id
+            self.llm.trace_parent_tool_call_id = self.parent_tool_call_id
         self.tool_context = tool_context or ToolContext.default()
         source_tools = tools if tools is not None else ALL_TOOLS
         self.tools = [tool.with_context(self.tool_context) for tool in source_tools]
@@ -109,8 +134,15 @@ class Agent:
                     t._parent_agent = self
 
     def _trace_event(self, event: str, **fields) -> None:
-        """Record an event with the current round; no-op when tracing is off."""
-        self.trace.record(event, round=self._round, **fields)
+        """Record an event with the current round and agent identity."""
+        self.trace.record(
+            event,
+            round=self._round,
+            agent_id=self.agent_id,
+            parent_agent_id=self.parent_agent_id,
+            parent_tool_call_id=self.parent_tool_call_id,
+            **fields,
+        )
 
     def _full_messages(self) -> list[dict]:
         return [{"role": "system", "content": self._system}] + self.messages
@@ -127,11 +159,19 @@ class Agent:
     ) -> str:
         """Process one user message. May involve multiple LLM/tool rounds."""
         self._round = 0
-        self._trace_event("agent_start", metadata={
+        # Privacy-first: input text is hashed by default; a redacted preview is
+        # only recorded when content tracing is explicitly enabled.
+        agent_meta = {
             "model": getattr(self.llm, "model", None),
             "max_rounds": self.max_rounds,
-            "input_preview": user_input[:200],
-        })
+            "input_len": len(user_input),
+            "input_hash": TraceRedactor.content_hash(user_input),
+        }
+        if self.trace.content_enabled:
+            agent_meta["input_preview"] = TraceRedactor.redact_text(
+                user_input[: self.trace.max_preview]
+            )
+        self._trace_event("agent_start", metadata=agent_meta)
         self.messages.append({"role": "user", "content": user_input})
 
         try:
@@ -146,6 +186,7 @@ class Agent:
                     tools=self._tool_schemas(),
                     on_token=on_token,
                     trace_round=self._round,
+                    purpose="agent_reasoning",
                 )
 
                 # no tool calls -> LLM is done, return text
@@ -191,33 +232,36 @@ class Agent:
 
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
-        tool = next((t for t in self.tools if t.name == tc.name), None)
-        if tool is None:
-            return f"Error: unknown tool '{tc.name}'"
-        try:
-            return tool.execute(**tc.arguments)
-        except ApprovalRequired as req:
-            if self._approval_handler is None:
-                self._trace_approval(req.request, "blocked")
-                return f"Blocked: {req.request.reason}\nCommand: {req.request.command}"
-            with self._approval_lock:
-                approved = self._approval_handler(req.request)
-            self._trace_approval(
-                req.request, "approved" if approved else "denied"
-            )
-            if approved:
-                kwargs = dict(tc.arguments)
-                kwargs["approved"] = True
-                try:
-                    return tool.execute(**kwargs)
-                except Exception as e:
-                    return f"Error executing {tc.name}: {e}"
-            else:
-                return f"User denied: {req.request.reason}\nCommand: {req.request.command}"
-        except TypeError as e:
-            return f"Error: bad arguments for {tc.name}: {e}"
-        except Exception as e:
-            return f"Error executing {tc.name}: {e}"
+        # Bind the tool_call_id to this execution context so tools (e.g.
+        # AgentTool) can learn which call triggered them, thread-safely.
+        with active_tool_call(tc.id):
+            tool = next((t for t in self.tools if t.name == tc.name), None)
+            if tool is None:
+                return f"Error: unknown tool '{tc.name}'"
+            try:
+                return tool.execute(**tc.arguments)
+            except ApprovalRequired as req:
+                if self._approval_handler is None:
+                    self._trace_approval(req.request, "blocked")
+                    return f"Blocked: {req.request.reason}\nCommand: {req.request.command}"
+                with self._approval_lock:
+                    approved = self._approval_handler(req.request)
+                self._trace_approval(
+                    req.request, "approved" if approved else "denied"
+                )
+                if approved:
+                    kwargs = dict(tc.arguments)
+                    kwargs["approved"] = True
+                    try:
+                        return tool.execute(**kwargs)
+                    except Exception as e:
+                        return f"Error executing {tc.name}: {e}"
+                else:
+                    return f"User denied: {req.request.reason}\nCommand: {req.request.command}"
+            except TypeError as e:
+                return f"Error: bad arguments for {tc.name}: {e}"
+            except Exception as e:
+                return f"Error executing {tc.name}: {e}"
 
     def _trace_approval(self, request: ApprovalRequest, result: str) -> None:
         """Record an approval decision. The command text is never recorded."""
@@ -397,22 +441,23 @@ class Agent:
 
     def _exec_tool_with_stats(self, tc) -> ToolExecution:
         args_hash = TraceRedactor.args_hash(tc.arguments)
+        safe_args = safe_tool_metadata(tc.name, tc.arguments)
         self._trace_event(
             "tool_start",
             tool_call_id=tc.id,
             tool_name=tc.name,
             tool_args_hash=args_hash,
+            metadata={"safe_args": safe_args} if safe_args else None,
         )
         started_at = time.monotonic()
         result = self._exec_tool(tc)
         elapsed = time.monotonic() - started_at
         status, error_category = classify_tool_result(result)
         latency_ms = elapsed * 1000
-        # Approval-blocked/denied results embed the command text; never let it
-        # reach the trace. Everything else gets a redacted preview (max 2 KB).
-        if status in ("blocked", "denied"):
-            output_preview = None
-        else:
+        # Privacy-first: only hashes by default. A redacted preview (max 2 KB)
+        # is recorded only when content tracing is explicitly enabled.
+        output_preview = None
+        if status not in ("blocked", "denied") and self.trace.content_enabled:
             output_preview = TraceRedactor.redact_text(result[: self.trace.max_preview])
         self._trace_event(
             "tool_end",
@@ -422,6 +467,7 @@ class Agent:
             status=status,
             error_category=error_category,
             output_len=len(result),
+            output_hash=TraceRedactor.content_hash(result),
             output_preview=output_preview,
         )
         if status == "error":

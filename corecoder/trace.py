@@ -1,28 +1,34 @@
 """Agent execution tracing - lightweight JSONL recorder.
 
-Phase 0 of the CoreCoder Harness Upgrade. Records one structured, append-only
-event stream per agent session covering the full execution chain:
+Phase 0.1 of the CoreCoder Harness Upgrade (hardening). Records one
+structured, append-only event stream per user task covering the full execution
+chain, including sub-agents:
 
-    Agent -> LLM -> Scheduler -> Tool -> Approval -> Context Compression
+    Agent(main) -> LLM -> Scheduler -> Tool -> Approval -> Context Compression
+        `-> AgentTool -> Agent(sub) -> LLM -> Tool -> ...
 
-Format: one JSON object per line (JSONL). Design rules:
+Design rules:
 
-- ``TraceRecorder()`` / ``TraceRecorder(None)`` is a fully disabled no-op;
-  ``record()`` returns immediately and creates no file.
-- Writes are serialized under a lock and ``seq`` is assigned inside the lock,
-  so it is strictly increasing across all threads.
+- ``TraceRecorder()`` / ``TraceRecorder(None)`` is a fully disabled no-op.
+- Every event carries its own ``schema_version`` (currently "1.0") and
+  ``trace_id``; sub-agents share the parent's ``trace_id`` but have their own
+  ``agent_id`` (plus ``parent_agent_id`` / ``parent_tool_call_id``).
+- Writes are serialized under a lock and ``seq`` is strictly increasing.
 - Recording failures are swallowed: tracing must never break the agent loop.
-- Credentials (API keys, ``api_key=``, ``password=``, tokens, Authorization
-  headers) are masked by :class:`TraceRedactor`; bash command text is never
-  recorded, only a sha256 hash.
-- :func:`summarize_trace` is the stable, stdlib-only aggregation interface
-  that the Eval Harness (Phase 1) will consume.
+- Privacy-first by default: content (user input, tool output, bash commands,
+  edit/write payloads) is never recorded - only sha256 hashes and an allowlist
+  of safe scalar metadata. Set ``CORECODER_TRACE_CONTENT=1`` to opt in to
+  redacted previews (max 2 KB); bash command text stays hash-only.
+- :func:`summarize_trace` is the stable aggregation interface for the Eval
+  Harness. When no data was collected (missing/empty file) ``metrics_available``
+  is False and process metrics are ``None`` - never faked as 0.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
@@ -32,6 +38,9 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+# Current trace schema version. Every serialized event carries this.
+SCHEMA_VERSION = "1.0"
 
 # ---------------------------------------------------------------------------
 # Redaction
@@ -88,6 +97,46 @@ class TraceRedactor:
         """Hash of a shell command; the raw command must never be recorded."""
         return "sha256:" + hashlib.sha256(command.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def content_hash(content: str) -> str:
+        """Hash of arbitrary content (user input / tool output)."""
+        return "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Safe tool-argument allowlist (privacy-first: whitelist beats redact-everything)
+# ---------------------------------------------------------------------------
+
+# Only these argument keys may be recorded verbatim, per tool. Everything else
+# (edit old_string/new_string, write content, bash command, MCP payloads,
+# agent task text, ...) is treated as sensitive and never dumped.
+_SAFE_TOOL_ARGUMENTS: dict[str, tuple[str, ...]] = {
+    "read_file": ("file_path",),
+    "edit_file": ("file_path",),
+    "write_file": ("file_path",),
+    "glob": ("path",),
+    "grep": ("path",),
+    "agent": ("mode", "action"),
+    "bash": (),  # command handled separately via command_hash
+}
+
+
+def safe_tool_metadata(tool_name: str, arguments: dict) -> dict:
+    """Extract the safe scalar metadata for one tool call.
+
+    Unknown tools default to an empty allowlist (treat everything as
+    sensitive). Bash additionally gets a ``command_hash``.
+    """
+    keys = _SAFE_TOOL_ARGUMENTS.get(tool_name, ())
+    meta = {
+        key: arguments[key]
+        for key in keys
+        if key in arguments and isinstance(arguments[key], (str, int, float, bool))
+    }
+    if tool_name == "bash" and isinstance(arguments.get("command"), str):
+        meta["command_hash"] = TraceRedactor.command_hash(arguments["command"])
+    return meta
+
 
 # ---------------------------------------------------------------------------
 # Event
@@ -95,15 +144,24 @@ class TraceRedactor:
 
 @dataclass
 class TraceEvent:
-    """One generic trace event. Fields not relevant to an event are None and
-    are omitted from the serialized JSON line."""
+    """One generic trace event.
+
+    Fields not relevant to an event are None and are omitted from the
+    serialized JSON line. ``schema_version`` and ``trace_id`` are always
+    present on every event.
+    """
 
     trace_id: str
     seq: int
     timestamp: float
     round: int
     event: str
+    schema_version: str = SCHEMA_VERSION
+    agent_id: str | None = None
+    parent_agent_id: str | None = None
+    parent_tool_call_id: str | None = None
     model: str | None = None
+    purpose: str | None = None
     latency_ms: float | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -111,14 +169,20 @@ class TraceEvent:
     tool_call_id: str | None = None
     tool_name: str | None = None
     tool_args_hash: str | None = None
+    command_hash: str | None = None
     status: str | None = None
     error_category: str | None = None
+    input_len: int | None = None
+    input_hash: str | None = None
+    input_preview: str | None = None
     output_len: int | None = None
+    output_hash: str | None = None
     output_preview: str | None = None
     metadata: dict | None = None
 
     def to_dict(self) -> dict:
         payload: dict = {
+            "schema_version": self.schema_version,
             "trace_id": self.trace_id,
             "seq": self.seq,
             "timestamp": self.timestamp,
@@ -126,7 +190,11 @@ class TraceEvent:
             "event": self.event,
         }
         for name in (
+            "agent_id",
+            "parent_agent_id",
+            "parent_tool_call_id",
             "model",
+            "purpose",
             "latency_ms",
             "prompt_tokens",
             "completion_tokens",
@@ -134,9 +202,14 @@ class TraceEvent:
             "tool_call_id",
             "tool_name",
             "tool_args_hash",
+            "command_hash",
             "status",
             "error_category",
+            "input_len",
+            "input_hash",
+            "input_preview",
             "output_len",
+            "output_hash",
             "output_preview",
             "metadata",
         ):
@@ -155,10 +228,23 @@ class TraceRecorder:
 
     ``path=None`` creates a disabled no-op recorder. When enabled, a
     ``trace_start`` event with seq 0 is written immediately.
+
+    Content policy: by default only hashes + safe metadata are recorded.
+    Set ``content_enabled=True`` (or env ``CORECODER_TRACE_CONTENT=1``) to also
+    record redacted previews. The recorder only *allows* previews; callers
+    (Agent/LLM) decide whether to pass them.
     """
 
-    def __init__(self, path: Path | str | None = None, max_preview: int = 2048):
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        max_preview: int = 2048,
+        content_enabled: bool | None = None,
+    ):
         self.max_preview = max_preview
+        if content_enabled is None:
+            content_enabled = os.getenv("CORECODER_TRACE_CONTENT") == "1"
+        self.content_enabled = content_enabled
         self.trace_id = f"trace_{int(time.time())}_{uuid.uuid4().hex[:8]}"
         self._lock = threading.Lock()
         self._file = None
@@ -177,12 +263,16 @@ class TraceRecorder:
                 self._file = None
             else:
                 self._write({
+                    "schema_version": SCHEMA_VERSION,
                     "trace_id": self.trace_id,
                     "seq": 0,
                     "timestamp": time.time(),
                     "round": 0,
                     "event": "trace_start",
-                    "metadata": {"path": str(self._path)},
+                    "metadata": {
+                        "path": str(self._path),
+                        "content_enabled": self.content_enabled,
+                    },
                 })
 
     @classmethod
@@ -198,7 +288,11 @@ class TraceRecorder:
         event: str,
         *,
         round: int = 0,
+        agent_id: str | None = None,
+        parent_agent_id: str | None = None,
+        parent_tool_call_id: str | None = None,
         model: str | None = None,
+        purpose: str | None = None,
         latency_ms: float | None = None,
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
@@ -206,9 +300,14 @@ class TraceRecorder:
         tool_call_id: str | None = None,
         tool_name: str | None = None,
         tool_args_hash: str | None = None,
+        command_hash: str | None = None,
         status: str | None = None,
         error_category: str | None = None,
+        input_len: int | None = None,
+        input_hash: str | None = None,
+        input_preview: str | None = None,
         output_len: int | None = None,
+        output_hash: str | None = None,
         output_preview: str | None = None,
         metadata: dict | None = None,
     ) -> None:
@@ -224,7 +323,11 @@ class TraceRecorder:
                     timestamp=time.time(),
                     round=round or 0,
                     event=event,
+                    agent_id=agent_id,
+                    parent_agent_id=parent_agent_id,
+                    parent_tool_call_id=parent_tool_call_id,
                     model=model,
+                    purpose=purpose,
                     latency_ms=latency_ms,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
@@ -232,9 +335,14 @@ class TraceRecorder:
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     tool_args_hash=tool_args_hash,
+                    command_hash=command_hash,
                     status=status,
                     error_category=error_category,
+                    input_len=input_len,
+                    input_hash=input_hash,
+                    input_preview=input_preview,
                     output_len=output_len,
+                    output_hash=output_hash,
                     output_preview=output_preview,
                     metadata=metadata,
                 ).to_dict())
@@ -287,13 +395,58 @@ def classify_tool_result(result: str) -> tuple[str, str | None]:
 # Aggregation (stable interface for the Eval Harness)
 # ---------------------------------------------------------------------------
 
+def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
+    """Summary for a trace where no data was collected.
+
+    Process metrics are None (unknown), never faked as 0, so "no data" cannot
+    be misread as "zero real calls/tokens".
+    """
+    return {
+        "events": 0,
+        "rounds": 0,
+        "trace_id": trace_id,
+        "schema_version": None,
+        "trace_complete": False,
+        "metrics_available": False,
+        "llm_calls": None,
+        "tool_calls": None,
+        "tool_calls_by_name": None,
+        "reasoning_llm_calls": None,
+        "summary_llm_calls": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "estimated_cost": None,
+        "llm_latency_ms": None,
+        "tool_latency_ms": None,
+        "retry_count": None,
+        "compression_count": None,
+        "compression_by_layer": None,
+        "approval_count": None,
+        "parallel_batches": None,
+        "serial_batches": None,
+        "per_agent": None,
+        "errors": {"count": 0, "by_category": {}, "first": []},
+        "trace_id_conflict": False,
+        "malformed_lines": malformed,
+    }
+
+
 def summarize_trace(path: str | Path) -> dict:
     """Aggregate a trace file into eval-friendly metrics.
 
     Pure stdlib function (no terminal UI, no Rich). Malformed lines are
-    skipped and counted in ``malformed_lines``. Raises ``FileNotFoundError``
-    when the file does not exist.
+    skipped and counted in ``malformed_lines``.
+
+    - Missing or empty file -> ``metrics_available=False`` with None metrics.
+    - Present trace without ``agent_end`` -> ``trace_complete=False``.
+    - Totals include every agent in the trace (main + sub-agents);
+      ``per_agent`` breaks llm/tool calls down by ``agent_id``.
     """
+    path = Path(path)
+    if not path.exists():
+        return _empty_summary(None)
+
     events: list[dict] = []
     malformed = 0
     with open(path, encoding="utf-8") as fh:
@@ -306,12 +459,25 @@ def summarize_trace(path: str | Path) -> dict:
             except json.JSONDecodeError:
                 malformed += 1
 
+    if not events:
+        return _empty_summary(None, malformed)
+
+    trace_id = events[0].get("trace_id")
+    trace_ids = {ev.get("trace_id") for ev in events if ev.get("trace_id")}
+    schema_version = events[0].get("schema_version") or "unknown"
+    has_agent_start = any(ev.get("event") == "agent_start" for ev in events)
+    has_agent_end = any(ev.get("event") == "agent_end" for ev in events)
+
     tool_counts: Counter[str] = Counter()
     compression_layers: Counter[str] = Counter()
     error_categories: Counter[str] = Counter()
     first_errors: list[dict] = []
+    per_agent_calls: Counter[str] = Counter()
+    per_agent_tools: Counter[str] = Counter()
 
     llm_calls = 0
+    reasoning_llm_calls = 0
+    summary_llm_calls = 0
     tool_calls = 0
     prompt_tokens = 0
     completion_tokens = 0
@@ -329,8 +495,15 @@ def summarize_trace(path: str | Path) -> dict:
     for ev in events:
         event = ev.get("event")
         rounds = max(rounds, int(ev.get("round") or 0))
+        agent = ev.get("agent_id") or "main"  # legacy traces: all main
         if event == "llm_end":
             llm_calls += 1
+            per_agent_calls[agent] += 1
+            purpose = ev.get("purpose")
+            if purpose == "agent_reasoning":
+                reasoning_llm_calls += 1
+            elif purpose == "context_summary":
+                summary_llm_calls += 1
             prompt_tokens += int(ev.get("prompt_tokens") or 0)
             completion_tokens += int(ev.get("completion_tokens") or 0)
             cost = ev.get("cost_usd")
@@ -340,6 +513,7 @@ def summarize_trace(path: str | Path) -> dict:
             llm_latency += float(ev.get("latency_ms") or 0.0)
         elif event == "tool_end":
             tool_calls += 1
+            per_agent_tools[agent] += 1
             tool_counts[str(ev.get("tool_name") or "?")] += 1
             tool_latency += float(ev.get("latency_ms") or 0.0)
         elif event == "llm_retry":
@@ -362,12 +536,26 @@ def summarize_trace(path: str | Path) -> dict:
             if len(first_errors) < 5:
                 first_errors.append(ev)
 
+    per_agent = {
+        agent_id: {
+            "llm_calls": per_agent_calls[agent_id],
+            "tool_calls": per_agent_tools[agent_id],
+        }
+        for agent_id in sorted(set(per_agent_calls) | set(per_agent_tools))
+    }
+
     return {
         "events": len(events),
         "rounds": rounds,
+        "trace_id": trace_id,
+        "schema_version": schema_version,
+        "trace_complete": has_agent_start and has_agent_end,
+        "metrics_available": True,
         "llm_calls": llm_calls,
         "tool_calls": tool_calls,
         "tool_calls_by_name": dict(tool_counts),
+        "reasoning_llm_calls": reasoning_llm_calls,
+        "summary_llm_calls": summary_llm_calls,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
@@ -380,19 +568,23 @@ def summarize_trace(path: str | Path) -> dict:
         "approval_count": approval_count,
         "parallel_batches": parallel_batches,
         "serial_batches": serial_batches,
+        "per_agent": per_agent,
         "errors": {
             "count": sum(error_categories.values()),
             "by_category": dict(error_categories),
             "first": first_errors,
         },
+        "trace_id_conflict": len(trace_ids) > 1,
         "malformed_lines": malformed,
     }
 
 
 __all__ = [
+    "SCHEMA_VERSION",
     "TraceEvent",
     "TraceRecorder",
     "TraceRedactor",
     "classify_tool_result",
+    "safe_tool_metadata",
     "summarize_trace",
 ]

@@ -11,7 +11,12 @@ because they share the parent workspace.
 
 import copy
 import uuid
-from .base import ConcurrencyMode, Tool, filesystem_resource
+from .base import (
+    ConcurrencyMode,
+    Tool,
+    filesystem_resource,
+    get_active_tool_call_id,
+)
 from ..approval import ApprovalRequest, ApprovalRequired
 
 
@@ -130,6 +135,11 @@ class AgentTool(Tool):
             max_context_tokens=parent.context.max_tokens,
             max_rounds=20,
             tool_context=child_context,
+            # Trace propagation: the sub-agent writes into the parent's
+            # recorder (same trace_id) under its own auto-generated agent_id.
+            trace=parent.trace,
+            parent_agent_id=parent.agent_id,
+            parent_tool_call_id=get_active_tool_call_id(),
         )
 
         try:
@@ -213,6 +223,11 @@ class AgentTool(Tool):
                     max_context_tokens=parent.context.max_tokens,
                     max_rounds=20,
                     tool_context=child_context,
+                    # Trace propagation: same recorder / trace_id as the parent,
+                    # own agent_id, linked via the triggering tool_call_id.
+                    trace=parent.trace,
+                    parent_agent_id=parent.agent_id,
+                    parent_tool_call_id=get_active_tool_call_id(),
                 )
                 result = sub.chat(
                     "[Isolated write sub-agent] Work only inside the disposable "

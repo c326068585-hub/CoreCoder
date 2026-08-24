@@ -61,7 +61,7 @@ class ScriptedLLM:
         self.total_completion_tokens = 0
         self.calls = 0
 
-    def chat(self, messages, tools=None, on_token=None, trace_round=None):
+    def chat(self, messages, tools=None, on_token=None, trace_round=None, purpose=None):
         resp = self.responses[min(self.calls, len(self.responses) - 1)]
         self.calls += 1
         self.total_prompt_tokens += resp.prompt_tokens
@@ -272,12 +272,24 @@ def test_tool_output_preview_redacts_secrets(tmp_path):
         def execute(self, **kwargs):
             return "result api_key=sk-abcdef1234567890 done"
 
+    # default (privacy-first) mode: no preview at all
     agent = Agent(llm=object(), tools=[LeakyTool()],
                   trace=TraceRecorder(tmp_path / "t.jsonl"))
     agent._exec_tools_safely([ToolCall("c1", "leaky", {})])
     text = (tmp_path / "t.jsonl").read_text(encoding="utf-8")
     assert "sk-abcdef1234567890" not in text
-    assert "api_key=***" in text
+    # check keys, not raw text: the tmp_path dir name itself contains
+    # "output_preview" (derived from the test function name)
+    assert all("output_preview" not in ev for ev in read_lines(tmp_path / "t.jsonl"))
+
+    # opt-in content mode: redacted preview appears, secrets stay masked
+    agent2 = Agent(llm=object(), tools=[LeakyTool()],
+                   trace=TraceRecorder(tmp_path / "t2.jsonl", content_enabled=True))
+    agent2._exec_tools_safely([ToolCall("c1", "leaky", {})])
+    text2 = (tmp_path / "t2.jsonl").read_text(encoding="utf-8")
+    assert "sk-abcdef1234567890" not in text2
+    assert "api_key=***" in text2
+    assert any("output_preview" in ev for ev in read_lines(tmp_path / "t2.jsonl"))
 
 
 # ---------------------------------------------------------------------------
@@ -649,7 +661,7 @@ def test_agent_end_error_path(tmp_path):
     class ExplodingLLM:
         trace = None
 
-        def chat(self, messages, tools=None, on_token=None, trace_round=None):
+        def chat(self, messages, tools=None, on_token=None, trace_round=None, purpose=None):
             raise RuntimeError("llm exploded")
 
     agent = Agent(llm=ExplodingLLM(), tools=[], trace=TraceRecorder(tmp_path / "t.jsonl"))
@@ -671,6 +683,7 @@ def test_agent_end_error_path(tmp_path):
 def test_summarize_metrics(tmp_path):
     path = tmp_path / "t.jsonl"
     rec = TraceRecorder(path)
+    rec.record("agent_start", metadata={"input_len": 3, "input_hash": "sha256:x"})
     rec.record("llm_end", round=1, model="deepseek-chat", prompt_tokens=100,
                completion_tokens=50, cost_usd=0.0001, latency_ms=200.0,
                metadata={"tool_call_count": 1})
@@ -695,10 +708,15 @@ def test_summarize_metrics(tmp_path):
                metadata={"risk_level": "high"})
     rec.record("batch_end", round=1, metadata={"parallel": True, "batch_size": 2})
     rec.record("batch_end", round=2, metadata={"parallel": False, "batch_size": 1})
+    rec.record("agent_end", status="ok")
     rec.close()
 
     s = summarize_trace(path)
-    assert s["events"] == 13
+    assert s["events"] == 15
+    assert s["schema_version"] == "1.0"
+    assert s["trace_id"] == rec.trace_id
+    assert s["trace_complete"] is True
+    assert s["metrics_available"] is True
     assert s["rounds"] == 2
     assert s["llm_calls"] == 2
     assert s["tool_calls"] == 3
@@ -721,15 +739,29 @@ def test_summarize_metrics(tmp_path):
     assert s["malformed_lines"] == 0
 
 
-def test_summarize_empty_file(tmp_path):
+def test_summarize_empty_file_no_data_is_not_zero(tmp_path):
     path = tmp_path / "t.jsonl"
     path.write_text("", encoding="utf-8")
     s = summarize_trace(path)
-    assert s["llm_calls"] == 0 and s["tool_calls"] == 0
-    assert s["total_tokens"] == 0
+    # no data collected must never be misread as zero real calls/tokens
+    assert s["metrics_available"] is False
+    assert s["trace_complete"] is False
+    assert s["llm_calls"] is None
+    assert s["tool_calls"] is None
+    assert s["total_tokens"] is None
     assert s["estimated_cost"] is None
-    assert s["errors"]["count"] == 0
-    assert s["malformed_lines"] == 0
+    assert s["per_agent"] is None
+
+
+def test_summarize_missing_file_no_data_is_not_zero(tmp_path):
+    s = summarize_trace(tmp_path / "missing.jsonl")
+    assert s["metrics_available"] is False
+    assert s["trace_complete"] is False
+    assert s["llm_calls"] is None
+    assert s["tool_calls"] is None
+    assert s["total_tokens"] is None
+    assert s["estimated_cost"] is None
+    assert s["trace_id"] is None
 
 
 def test_summarize_skips_malformed_lines(tmp_path):
@@ -781,3 +813,372 @@ def test_summarize_aggregates_agent_run(tmp_path):
     assert s["prompt_tokens"] == 20 and s["completion_tokens"] == 10
     assert s["total_tokens"] == 30
     assert s["errors"]["count"] == 0
+    assert s["trace_complete"] is True
+    assert s["metrics_available"] is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.1: Sub-Agent trace propagation
+# ---------------------------------------------------------------------------
+
+class ScriptedSubLLM:
+    """Fake LLM that drives: main -> agent(read_only) -> sub(read_file) -> done.
+
+    The sub-agent receives a copy (``_child_llm``), so ``_sub_step`` state is
+    isolated per agent.
+    """
+
+    trace = None
+    trace_agent_id = None
+    trace_parent_agent_id = None
+    trace_parent_tool_call_id = None
+
+    def __init__(self):
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+        self._sub_step = False
+
+    def chat(self, messages, tools=None, on_token=None, trace_round=None, purpose=None):
+        # Emulate the real LLM.chat tracing contract (llm_start/llm_end with
+        # the LLM's agent identity and purpose).
+        if self.trace is not None:
+            self.trace.record(
+                "llm_start", round=trace_round or 0, purpose=purpose, model="fake",
+                agent_id=self.trace_agent_id,
+                parent_agent_id=self.trace_parent_agent_id,
+                parent_tool_call_id=self.trace_parent_tool_call_id,
+                metadata={"messages": len(messages), "tools": len(tools) if tools else 0},
+            )
+        resp = self._pick(messages)
+        if self.trace is not None:
+            self.trace.record(
+                "llm_end", round=trace_round or 0, purpose=purpose, model="fake",
+                agent_id=self.trace_agent_id,
+                parent_agent_id=self.trace_parent_agent_id,
+                parent_tool_call_id=self.trace_parent_tool_call_id,
+                latency_ms=0.0,
+                prompt_tokens=resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens,
+                cost_usd=None,
+                metadata={"tool_call_count": len(resp.tool_calls)},
+            )
+        return resp
+
+    def _pick(self, messages):
+        last = messages[-1]
+        content = str(last.get("content") or "")
+        if last.get("role") == "user" and "Use the agent tool" in content:
+            return LLMResponse(
+                tool_calls=[ToolCall("call_main", "agent",
+                                     {"task": "inspect a.txt", "mode": "read_only"})],
+                prompt_tokens=10, completion_tokens=5,
+            )
+        if last.get("role") == "user" and "Read-only sub-agent" in content:
+            if not self._sub_step:
+                self._sub_step = True
+                return LLMResponse(
+                    tool_calls=[ToolCall("call_sub", "read_file", {"file_path": "a.txt"})],
+                    prompt_tokens=10, completion_tokens=5,
+                )
+            return LLMResponse(content="sub analysis done", prompt_tokens=10, completion_tokens=5)
+        return LLMResponse(content="main done", prompt_tokens=10, completion_tokens=5)
+
+
+def test_subagent_trace_propagation(tmp_path):
+    from corecoder.tools.agent import AgentTool
+    from corecoder.tools.grep import GrepTool
+    from corecoder.tools.read import ReadFileTool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hello\n")
+    path = tmp_path / "t.jsonl"
+    rec = TraceRecorder(path)
+
+    agent = Agent(llm=ScriptedSubLLM(), tools=[ReadFileTool(), GrepTool(), AgentTool()],
+                  tool_context=ToolContext(ws), trace=rec)
+    assert agent.chat("Use the agent tool to inspect the workspace") == "main done"
+
+    lines = read_lines(path)
+    assert lines[0]["event"] == "trace_start"
+
+    # identity: main vs auto-generated sub_xxxx
+    main_events = [ev for ev in lines if ev.get("agent_id") == "main"]
+    assert main_events
+    assert all(ev.get("parent_agent_id") is None for ev in main_events)
+
+    sub_events = [ev for ev in lines if str(ev.get("agent_id", "")).startswith("sub_")]
+    assert sub_events
+    sub_id = sub_events[0]["agent_id"]
+    assert all(ev["agent_id"] == sub_id for ev in sub_events)
+    assert all(ev["parent_agent_id"] == "main" for ev in sub_events)
+    assert all(ev["parent_tool_call_id"] == "call_main" for ev in sub_events)
+
+    # single trace_id across main + sub
+    trace_ids = {ev["trace_id"] for ev in lines}
+    assert len(trace_ids) == 1 and trace_ids.pop() == rec.trace_id
+
+    # sub-agent events are recorded: its own agent_start/agent_end, LLM, tool
+    assert any(ev["event"] == "agent_start" and ev["agent_id"] == sub_id for ev in lines)
+    assert any(ev["event"] == "agent_end" and ev["agent_id"] == sub_id for ev in lines)
+    assert any(ev["event"] == "llm_end" and ev["agent_id"] == sub_id for ev in lines)
+    assert any(ev["event"] == "tool_end" and ev["agent_id"] == sub_id for ev in lines)
+    assert any(ev["event"] == "agent_start" and ev["agent_id"] == "main" for ev in lines)
+    assert any(ev["event"] == "agent_end" and ev["agent_id"] == "main" for ev in lines)
+
+    # aggregation: totals include the sub-agent, per_agent distinguishes them
+    s = summarize_trace(path)
+    assert s["trace_complete"] is True
+    assert s["llm_calls"] == 4  # main 2 + sub 2
+    assert s["tool_calls"] == 2  # main agent-tool call + sub read_file call
+    assert "main" in s["per_agent"] and sub_id in s["per_agent"]
+    assert s["per_agent"]["main"]["llm_calls"] == 2
+    assert s["per_agent"]["main"]["tool_calls"] == 1
+    assert s["per_agent"][sub_id]["llm_calls"] == 2
+    assert s["per_agent"][sub_id]["tool_calls"] == 1
+
+
+def test_subagent_no_nested_recursion_and_isolation(tmp_path):
+    """Sub-agents still cannot spawn their own sub-agents and keep isolated
+    messages/tool sets."""
+    from corecoder.tools.agent import AgentTool
+    from corecoder.tools.grep import GrepTool
+    from corecoder.tools.read import ReadFileTool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hi\n")
+    agent = Agent(llm=ScriptedSubLLM(), tools=[ReadFileTool(), GrepTool(), AgentTool()],
+                  tool_context=ToolContext(ws), trace=TraceRecorder(tmp_path / "t.jsonl"))
+
+    # read_only sub-agents only receive read-only tools (no agent tool)
+    observed = {"tool_sets": []}
+
+    class CaptureLLM(ScriptedSubLLM):
+        def chat(self, messages, tools=None, on_token=None, trace_round=None, purpose=None):
+            observed["tool_sets"].append(
+                [t["function"]["name"] for t in tools] if tools else []
+            )
+            return super().chat(messages, tools, on_token, trace_round, purpose)
+
+    agent.llm = CaptureLLM()
+    agent.chat("Use the agent tool to inspect the workspace")
+    # the sub-agent's tool set is exactly the read-only tools (agent excluded),
+    # while the main agent keeps its full set
+    assert ["read_file", "grep"] in observed["tool_sets"]
+    assert ["read_file", "grep", "agent"] in observed["tool_sets"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.1: LLM purpose classification
+# ---------------------------------------------------------------------------
+
+def test_llm_purpose_classification(tmp_path):
+    path = tmp_path / "t.jsonl"
+    rec = TraceRecorder(path)
+    rec.record("agent_start", metadata={"input_len": 1})
+    rec.record("llm_end", round=1, purpose="agent_reasoning", model="m",
+               prompt_tokens=10, completion_tokens=5, cost_usd=0.001)
+    rec.record("llm_end", round=1, purpose="agent_reasoning", model="m",
+               prompt_tokens=10, completion_tokens=5, cost_usd=0.001)
+    rec.record("llm_end", round=2, purpose="context_summary", model="m",
+               prompt_tokens=20, completion_tokens=10, cost_usd=0.002)
+    rec.record("llm_end", round=2, purpose="context_summary", model="m",
+               prompt_tokens=5, completion_tokens=2, cost_usd=0.0001)
+    rec.record("agent_end", status="ok")
+    rec.close()
+
+    s = summarize_trace(path)
+    assert s["llm_calls"] == 4
+    assert s["reasoning_llm_calls"] == 2
+    assert s["summary_llm_calls"] == 2
+    assert s["llm_calls"] == s["reasoning_llm_calls"] + s["summary_llm_calls"]
+    assert s["prompt_tokens"] == 45 and s["completion_tokens"] == 22
+    assert s["total_tokens"] == 67
+    assert s["estimated_cost"] == pytest.approx(0.0041)
+
+
+def test_agent_chat_records_reasoning_purpose(tmp_path):
+    from corecoder.tools.read import ReadFileTool
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("x\n")
+    rec = TraceRecorder(tmp_path / "t.jsonl")
+    llm, _ = make_openai_llm(rec, [
+        iter([
+            _Chunk(choices=[_Choice(_Delta(content="ok"))]),
+            _Chunk(usage=_Usage(5, 2)),
+        ]),
+    ])
+    agent = Agent(llm=llm, tools=[ReadFileTool()], tool_context=ToolContext(ws), trace=rec)
+    agent.chat("hi")
+    ends = [ev for ev in read_lines(tmp_path / "t.jsonl") if ev["event"] == "llm_end"]
+    assert len(ends) == 1
+    assert ends[0]["purpose"] == "agent_reasoning"
+    assert ends[0]["agent_id"] == "main"
+
+
+def test_context_summary_records_purpose(tmp_path):
+    rec = TraceRecorder(tmp_path / "t.jsonl")
+
+    class SummaryLLM:
+        trace = None
+        trace_agent_id = None
+        trace_parent_agent_id = None
+        trace_parent_tool_call_id = None
+
+        def __init__(self):
+            self.trace = rec
+            self.total_prompt_tokens = 0
+            self.total_completion_tokens = 0
+
+        def chat(self, messages, tools=None, on_token=None, trace_round=None, purpose=None):
+            # emulate the real LLM.chat tracing contract
+            self.trace.record(
+                "llm_start", round=trace_round or 0, purpose=purpose, model="fake",
+                agent_id=self.trace_agent_id, parent_agent_id=self.trace_parent_agent_id,
+                parent_tool_call_id=self.trace_parent_tool_call_id,
+                metadata={"messages": len(messages), "tools": len(tools) if tools else 0},
+            )
+            self.trace.record(
+                "llm_end", round=trace_round or 0, purpose=purpose, model="fake",
+                agent_id=self.trace_agent_id, parent_agent_id=self.trace_parent_agent_id,
+                parent_tool_call_id=self.trace_parent_tool_call_id,
+                latency_ms=0.0, prompt_tokens=10, completion_tokens=5, cost_usd=None,
+                metadata={"tool_call_count": 0},
+            )
+            return LLMResponse(content="summary", prompt_tokens=10, completion_tokens=5)
+
+    ctx = ContextManager(max_tokens=2000, trace=rec)
+    msgs = [{"role": "user", "content": f"msg {i} " + "z" * 50} for i in range(12)]
+    for i in range(12):
+        msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": ("b" * 80 + "\n") * 25})
+    ctx.maybe_compress(msgs, SummaryLLM(), trace_round=1)
+
+    ends = [ev for ev in read_lines(tmp_path / "t.jsonl") if ev["event"] == "llm_end"]
+    assert ends
+    assert all(ev["purpose"] == "context_summary" for ev in ends)
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.1: Trace schema / completeness
+# ---------------------------------------------------------------------------
+
+def test_every_event_has_schema_and_trace_id(tmp_path):
+    rec = TraceRecorder(tmp_path / "t.jsonl")
+    rec.record("round_start", round=1)
+    rec.record("llm_end", round=1, purpose="agent_reasoning", model="m")
+    rec.record("tool_end", round=1, tool_name="x")
+    rec.close()
+    lines = read_lines(tmp_path / "t.jsonl")
+    for ev in lines:
+        assert ev["schema_version"] == "1.0"
+        assert ev["trace_id"] == rec.trace_id
+    seqs = [ev["seq"] for ev in lines]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+
+def test_trace_complete_semantics(tmp_path):
+    # complete run
+    p1 = tmp_path / "c.jsonl"
+    rec = TraceRecorder(p1)
+    rec.record("agent_start", metadata={"input_len": 1})
+    rec.record("round_start", round=1)
+    rec.record("agent_end", status="ok")
+    rec.close()
+    assert summarize_trace(p1)["trace_complete"] is True
+
+    # truncated run (agent killed): agent_start present, agent_end missing
+    p2 = tmp_path / "t.jsonl"
+    rec2 = TraceRecorder(p2)
+    rec2.record("agent_start", metadata={"input_len": 1})
+    rec2.record("round_start", round=1)
+    rec2.close()
+    s = summarize_trace(p2)
+    assert s["trace_complete"] is False
+    assert s["metrics_available"] is True
+    assert s["events"] == 3  # trace_start + agent_start + round_start
+
+
+def test_summarize_detects_trace_id_conflict(tmp_path):
+    path = tmp_path / "t.jsonl"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"schema_version":"1.0","trace_id":"trace_a","seq":1,"timestamp":0,"round":0,"event":"agent_start"}\n')
+        fh.write('{"schema_version":"1.0","trace_id":"trace_b","seq":2,"timestamp":0,"round":0,"event":"tool_end"}\n')
+    s = summarize_trace(path)
+    assert s["trace_id_conflict"] is True
+    assert s["trace_id"] == "trace_a"
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.1: Privacy-first content policy
+# ---------------------------------------------------------------------------
+
+def test_privacy_default_omits_content(tmp_path):
+    from corecoder.tools import get_tool
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "secret.py").write_text("SECRET_SOURCE_CODE_XYZ\n")
+
+    tools = [get_tool("read_file"), get_tool("edit_file"), get_tool("write_file"),
+             get_tool("bash")]
+    agent = Agent(llm=object(), tools=tools, tool_context=ToolContext(ws),
+                  trace=TraceRecorder(tmp_path / "t.jsonl"))
+    agent._exec_tools_safely([
+        ToolCall("c1", "read_file", {"file_path": "secret.py"}),
+        ToolCall("c2", "edit_file", {"file_path": "secret.py",
+                                     "old_string": "SECRET_SOURCE_CODE_XYZ",
+                                     "new_string": "REDACTED"}),
+        ToolCall("c3", "write_file", {"file_path": "new.py",
+                                      "content": "SECRET_SOURCE_CODE_XYZ"}),
+        ToolCall("c4", "bash", {"command": "echo SECRET_SOURCE_CODE_XYZ"}),
+    ])
+
+    text = (tmp_path / "t.jsonl").read_text(encoding="utf-8")
+    assert "SECRET_SOURCE_CODE_XYZ" not in text
+    assert all("output_preview" not in ev for ev in read_lines(tmp_path / "t.jsonl"))
+    assert all("input_preview" not in ev for ev in read_lines(tmp_path / "t.jsonl"))
+    assert "sha256:" in text  # hashes recorded instead
+
+    lines = read_lines(tmp_path / "t.jsonl")
+    starts = [ev for ev in lines if ev["event"] == "tool_start"]
+    read_start = next(ev for ev in starts if ev["tool_call_id"] == "c1")
+    assert read_start["metadata"]["safe_args"] == {"file_path": "secret.py"}
+    edit_start = next(ev for ev in starts if ev["tool_call_id"] == "c2")
+    assert edit_start["metadata"]["safe_args"] == {"file_path": "secret.py"}
+    # sensitive args are hashed, never dumped
+    assert read_start["tool_args_hash"].startswith("sha256:")
+    bash_start = next(ev for ev in starts if ev["tool_call_id"] == "c4")
+    assert "command_hash" in bash_start["metadata"]["safe_args"]
+
+
+def test_privacy_bash_command_hash_even_in_content_mode(tmp_path):
+    from corecoder.tools import get_tool
+    agent = Agent(llm=object(), tools=[get_tool("bash")],
+                  trace=TraceRecorder(tmp_path / "t.jsonl", content_enabled=True))
+    agent._exec_tools_safely([ToolCall("c1", "bash", {"command": "pwd # CC-TRACE-SECRET-COMMAND"})])
+    text = (tmp_path / "t.jsonl").read_text(encoding="utf-8")
+    assert "CC-TRACE-SECRET-COMMAND" not in text
+    assert "command_hash" in text
+
+
+def test_privacy_content_mode_user_input_preview(tmp_path):
+    llm = ScriptedLLM([LLMResponse(content="ok", prompt_tokens=5, completion_tokens=2)])
+    agent = Agent(llm=llm, tools=[],
+                  trace=TraceRecorder(tmp_path / "t.jsonl", content_enabled=True))
+    agent.chat("fix api_key=sk-abcdef1234567890 please")
+    lines = read_lines(tmp_path / "t.jsonl")
+    start = next(ev for ev in lines if ev["event"] == "agent_start")
+    assert "sk-abcdef1234567890" not in start["metadata"]["input_preview"]
+    assert "api_key=***" in start["metadata"]["input_preview"]
+    assert start["metadata"]["input_len"] == len("fix api_key=sk-abcdef1234567890 please")
+    assert start["metadata"]["input_hash"].startswith("sha256:")
+
+
+def test_content_env_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setenv("CORECODER_TRACE_CONTENT", "1")
+    rec = TraceRecorder(tmp_path / "t.jsonl")
+    assert rec.content_enabled is True
+    monkeypatch.delenv("CORECODER_TRACE_CONTENT")
+    rec2 = TraceRecorder(tmp_path / "t2.jsonl")
+    assert rec2.content_enabled is False

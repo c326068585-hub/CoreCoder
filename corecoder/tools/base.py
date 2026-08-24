@@ -1,11 +1,36 @@
 """Base class for all tools."""
 
 from abc import ABC, abstractmethod
+import contextlib
+import contextvars
 import copy
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from .context import ToolContext
+
+# Thread-local (contextvars) id of the tool call currently being executed.
+# Set by the Agent around tool.execute() so tools like AgentTool can learn the
+# tool_call_id that triggered them without sharing mutable state across the
+# parallel-batch worker threads.
+_ACTIVE_TOOL_CALL_ID: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("active_tool_call_id", default=None)
+)
+
+
+def get_active_tool_call_id() -> str | None:
+    """Return the tool_call_id of the tool call currently being executed."""
+    return _ACTIVE_TOOL_CALL_ID.get()
+
+
+@contextlib.contextmanager
+def active_tool_call(tool_call_id: str):
+    """Bind a tool_call_id to the current execution context for its duration."""
+    token = _ACTIVE_TOOL_CALL_ID.set(tool_call_id)
+    try:
+        yield
+    finally:
+        _ACTIVE_TOOL_CALL_ID.reset(token)
 
 
 class ConcurrencyMode(str, Enum):

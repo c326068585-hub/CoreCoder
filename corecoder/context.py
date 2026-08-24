@@ -185,6 +185,7 @@ class ContextManager:
                         },
                         {"role": "user", "content": flat[:15000]},
                     ],
+                    purpose="context_summary",
                 )
                 return resp.content
             except Exception:
