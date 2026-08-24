@@ -1,0 +1,1 @@
+{"difficulty":"long","capabilities":["context_pressure","config_semantics","repository_navigation","silent_logic_debugging"],"requires_new_tests":false,"timeout_seconds":900}

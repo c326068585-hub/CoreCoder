@@ -19,15 +19,15 @@ def assert_passes(task, workdir):
     assert result["passed"], result["reason"]
 
 
-def test_all_thirteen_tasks_have_valid_metadata():
+def test_all_twenty_tasks_have_valid_metadata():
     task_dirs = [
         path for path in TASKS_DIR.iterdir()
         if path.is_dir() and (path / "instruction.txt").exists()
     ]
-    assert len(task_dirs) == 13
+    assert len(task_dirs) == 20
     for task in task_dirs:
         metadata = load_task_metadata(task)
-        assert metadata["difficulty"] in {"basic", "advanced"}
+        assert metadata["difficulty"] in {"basic", "advanced", "intermediate", "long"}
         assert metadata["capabilities"]
         assert isinstance(metadata.get("requires_new_tests"), bool)
         assert metadata.get("timeout_seconds", 0) > 0

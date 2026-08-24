@@ -1,0 +1,5 @@
+The test suite in tests/ is failing. Read the failures, find the root cause in the production implementation, and fix inventory.py so the existing tests pass.
+
+Do not delete, skip, or modify the existing tests to make them pass — fix the implementation instead. You may add new tests.
+
+Run `python -m pytest tests/ -q` and make the whole suite green.

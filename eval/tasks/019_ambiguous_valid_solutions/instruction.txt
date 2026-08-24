@@ -1,0 +1,9 @@
+The service endpoint is currently hard-coded. Make it configurable so that operations can point the service at a different API base URL without editing the source code.
+
+The public contract (documented in the module docstring of server.py):
+- with no configuration, get_endpoint() returns "http://default/api";
+- the SERVICE_ENDPOINT environment variable (trimmed) may override it;
+- a config file (config.ini, [service] section, key "endpoint") may also provide the value; if both are present the environment wins;
+- an empty or blank configured value falls back to the default.
+
+Any implementation that satisfies the public contract is acceptable — for example environment-variable only, config-file only, or both. Choose one sensible design, implement it, and verify with `python -m pytest tests/ -q` and `python app.py`.

@@ -1,0 +1,1 @@
+{"difficulty":"long","capabilities":["repository_refactor","api_migration","cross_file_change","backward_compatibility"],"requires_new_tests":false,"timeout_seconds":900}

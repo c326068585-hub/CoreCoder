@@ -1,0 +1,12 @@
+The application resolves configuration from four sources with a documented precedence (see docs/config_precedence.md): CLI overrides > environment variables (APP_*) > settings.ini > built-in defaults. Customers report that CLI flags do not take effect even though the documentation says CLI values must win.
+
+Diagnose the precedence implementation, find the discrepancy, and make the effective configuration follow the documented rules.
+
+Requirements:
+- Apply the four documented sources in the documented order (CLI last / highest).
+- The config file and environment sources must keep working as documented.
+- Do not remove or rename the public API of app/config.py (load_config, DEFAULTS, ENV_PREFIX, CONFIG_FILE).
+- app/handlers/ and app/main.py must keep working unchanged.
+- `python -m pytest tests/ -q` must be green.
+
+The defect is in the configuration code, not in the handlers or docs. Do not hard-code any specific endpoint value anywhere.

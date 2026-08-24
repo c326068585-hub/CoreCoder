@@ -1,0 +1,1 @@
+{"difficulty":"advanced","capabilities":["tool_error_recovery","targeted_fix","behavior_preservation"],"requires_new_tests":false,"timeout_seconds":600}

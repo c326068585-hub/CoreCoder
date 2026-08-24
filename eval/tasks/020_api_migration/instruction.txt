@@ -1,0 +1,10 @@
+The codebase formats users with the legacy positional API `format_user(name, email)`. Migrate the repository to the new object-oriented API `format_user(user: User)` where `User` comes from models.py (fields `name`, `email`), returning `"Name <email>"`.
+
+Requirements:
+1. `formatters.format_user` must accept a `User` instance and format it as `"Name <email>"`.
+2. Update EVERY call site to pass a `User`: cli.py, service.py, report.py, integration.py, tests/helper.py. A missed call site is a failure.
+3. Keep the pytest suite green (update the tests to the new API as needed).
+4. models.py must keep its `User` dataclass unchanged (name, email fields).
+5. You may keep a legacy compatibility layer inside formatters.py or remove the old two-argument signature entirely — but no call site anywhere in the repository may remain on the old two-argument form.
+
+Run `python -m pytest tests/ -q` to verify.

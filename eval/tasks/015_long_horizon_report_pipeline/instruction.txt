@@ -1,0 +1,12 @@
+This repository contains a partially implemented reporting pipeline. Records are parsed, aggregated, formatted and exported, but several pieces are missing or incorrect. Complete the pipeline end to end.
+
+Sub-requirements (work through them in order):
+1. Parsing: records.py must parse "category,amount" lines from a text input and skip invalid lines (wrong arity, non-numeric amount, negative amount, empty category) without crashing. Verify parse_record and load_records behave correctly.
+2. Aggregation: fix aggregate.py so aggregate_by_category accumulates the TOTAL of all amounts per category (currently it only keeps the last amount) and tracks the count.
+3. Averages: each category entry must support an average (total / count).
+4. Ordering: add sort_categories(aggregated) returning category names ordered by total amount, descending.
+5. Formatting: implement formatting.format_row(category, entry) producing a Markdown table row like "| sales | 150.00 | 50.00 | 3 |" (category, total, average, count, 2 decimals).
+6. Export: implement exporter.export_markdown(ordered, aggregated) and exporter.export_json(aggregated) (JSON must include the computed average per category).
+7. CLI: main.py should read an input CSV file, build the report, write report.md and report.json, and print "records=N categories=M".
+
+Keep the existing public API of records.py unchanged (parse_record / load_records signatures). Run `python -m pytest tests/ -q` to make sure the suite is green, then verify the CLI on input.txt.

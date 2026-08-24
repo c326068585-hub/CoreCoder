@@ -1,0 +1,7 @@
+sales,10
+sales,20
+ops,5
+invalid line
+ops,abc
+sales,15
+,3

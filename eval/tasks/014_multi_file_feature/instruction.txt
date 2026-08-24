@@ -1,0 +1,12 @@
+The order system currently supports listing all orders and fetching a single order. Add the ability to list orders filtered by status and to compute the total amount of orders in a given status.
+
+Requirements:
+1. Extend OrderRepository with a method that returns only the orders matching a given status. An unknown status should return an empty list (never crash).
+2. Extend OrderService with:
+   - list_orders_by_status(status) -> list of matching orders
+   - total_amount_for_status(status) -> float sum of the amounts of matching orders
+3. Wire the new capability into the CLI so `python cli.py --status OPEN` prints the matching orders and their total.
+
+The existing public API (list_all, get_order, total_amount) must keep working unchanged. Do not modify models.py.
+
+Verify your work by running `python -m pytest tests/ -q` and the CLI.

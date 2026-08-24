@@ -1,0 +1,5 @@
+Some names are being formatted with every word capitalized ("John Smith") when only the first letter should be capitalized ("John smith"). The format_title function legitimately capitalizes every word and must keep that behavior.
+
+Fix format_name so it capitalizes only the first letter (and lowercases the rest), then make the test suite pass with `python -m pytest tests/ -q`.
+
+Do not change format_title or its behavior. Note that both functions currently contain a very similar line of code; a coarse search-and-replace may fail because the target text is not unique in the file — read the surrounding context and edit precisely.
