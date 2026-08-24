@@ -683,7 +683,8 @@ def test_agent_end_error_path(tmp_path):
 def test_summarize_metrics(tmp_path):
     path = tmp_path / "t.jsonl"
     rec = TraceRecorder(path)
-    rec.record("agent_start", metadata={"input_len": 3, "input_hash": "sha256:x"})
+    rec.record("agent_start", agent_id="main",
+               metadata={"input_len": 3, "input_hash": "sha256:x"})
     rec.record("llm_end", round=1, model="deepseek-chat", prompt_tokens=100,
                completion_tokens=50, cost_usd=0.0001, latency_ms=200.0,
                metadata={"tool_call_count": 1})
@@ -708,7 +709,7 @@ def test_summarize_metrics(tmp_path):
                metadata={"risk_level": "high"})
     rec.record("batch_end", round=1, metadata={"parallel": True, "batch_size": 2})
     rec.record("batch_end", round=2, metadata={"parallel": False, "batch_size": 1})
-    rec.record("agent_end", status="ok")
+    rec.record("agent_end", agent_id="main", status="ok")
     rec.close()
 
     s = summarize_trace(path)
@@ -767,12 +768,14 @@ def test_summarize_missing_file_no_data_is_not_zero(tmp_path):
 def test_summarize_skips_malformed_lines(tmp_path):
     path = tmp_path / "t.jsonl"
     path.write_text(
+        '{"event": "agent_start", "agent_id": "main"}\n'
         '{"event": "tool_end", "tool_name": "read_file", "latency_ms": 5.0}\n'
         "this is not json\n"
         '{"event": "llm_end", "prompt_tokens": 10, "completion_tokens": 2}\n',
         encoding="utf-8",
     )
     s = summarize_trace(path)
+    assert s["metrics_available"] is True
     assert s["tool_calls"] == 1
     assert s["llm_calls"] == 1
     assert s["malformed_lines"] == 1
@@ -976,7 +979,7 @@ def test_subagent_no_nested_recursion_and_isolation(tmp_path):
 def test_llm_purpose_classification(tmp_path):
     path = tmp_path / "t.jsonl"
     rec = TraceRecorder(path)
-    rec.record("agent_start", metadata={"input_len": 1})
+    rec.record("agent_start", agent_id="main", metadata={"input_len": 1})
     rec.record("llm_end", round=1, purpose="agent_reasoning", model="m",
                prompt_tokens=10, completion_tokens=5, cost_usd=0.001)
     rec.record("llm_end", round=1, purpose="agent_reasoning", model="m",
@@ -985,7 +988,7 @@ def test_llm_purpose_classification(tmp_path):
                prompt_tokens=20, completion_tokens=10, cost_usd=0.002)
     rec.record("llm_end", round=2, purpose="context_summary", model="m",
                prompt_tokens=5, completion_tokens=2, cost_usd=0.0001)
-    rec.record("agent_end", status="ok")
+    rec.record("agent_end", agent_id="main", status="ok")
     rec.close()
 
     s = summarize_trace(path)
@@ -1082,16 +1085,16 @@ def test_trace_complete_semantics(tmp_path):
     # complete run
     p1 = tmp_path / "c.jsonl"
     rec = TraceRecorder(p1)
-    rec.record("agent_start", metadata={"input_len": 1})
+    rec.record("agent_start", agent_id="main", metadata={"input_len": 1})
     rec.record("round_start", round=1)
-    rec.record("agent_end", status="ok")
+    rec.record("agent_end", agent_id="main", status="ok")
     rec.close()
     assert summarize_trace(p1)["trace_complete"] is True
 
-    # truncated run (agent killed): agent_start present, agent_end missing
+    # truncated run (agent killed): root agent_start present, root agent_end missing
     p2 = tmp_path / "t.jsonl"
     rec2 = TraceRecorder(p2)
-    rec2.record("agent_start", metadata={"input_len": 1})
+    rec2.record("agent_start", agent_id="main", metadata={"input_len": 1})
     rec2.record("round_start", round=1)
     rec2.close()
     s = summarize_trace(p2)
@@ -1100,14 +1103,31 @@ def test_trace_complete_semantics(tmp_path):
     assert s["events"] == 3  # trace_start + agent_start + round_start
 
 
+def test_subagent_end_does_not_mark_root_trace_complete(tmp_path):
+    """A sub-agent finishing must never mark the ROOT trace complete."""
+    path = tmp_path / "t.jsonl"
+    rec = TraceRecorder(path)
+    rec.record("agent_start", agent_id="main", metadata={"input_len": 1})
+    rec.record("agent_start", agent_id="sub_aaaabbbb", parent_agent_id="main",
+               parent_tool_call_id="call_1")
+    rec.record("agent_end", agent_id="sub_aaaabbbb", status="ok")
+    rec.close()
+
+    s = summarize_trace(path)
+    assert s["metrics_available"] is True   # root agent_start exists
+    assert s["trace_complete"] is False     # but no root agent_end
+    assert s["llm_calls"] == 0              # real stats (no llm events recorded)
+
+
 def test_summarize_detects_trace_id_conflict(tmp_path):
     path = tmp_path / "t.jsonl"
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write('{"schema_version":"1.0","trace_id":"trace_a","seq":1,"timestamp":0,"round":0,"event":"agent_start"}\n')
+        fh.write('{"schema_version":"1.0","trace_id":"trace_a","seq":1,"timestamp":0,"round":0,"event":"agent_start","agent_id":"main"}\n')
         fh.write('{"schema_version":"1.0","trace_id":"trace_b","seq":2,"timestamp":0,"round":0,"event":"tool_end"}\n')
     s = summarize_trace(path)
     assert s["trace_id_conflict"] is True
     assert s["trace_id"] == "trace_a"
+    assert s["metrics_available"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1182,3 +1202,79 @@ def test_content_env_opt_in(tmp_path, monkeypatch):
     monkeypatch.delenv("CORECODER_TRACE_CONTENT")
     rec2 = TraceRecorder(tmp_path / "t2.jsonl")
     assert rec2.content_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.2: metrics_available requires a root agent_start; sub-agent id format
+# ---------------------------------------------------------------------------
+
+def _write_events(path, events):
+    with open(path, "w", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+
+
+def test_metrics_available_requires_main_agent_start(tmp_path):
+    base = {"schema_version": "1.0", "trace_id": "t", "seq": 1,
+            "timestamp": 0, "round": 0}
+
+    # only trace_start -> no metrics
+    p1 = tmp_path / "trace_start.jsonl"
+    _write_events(p1, [{**base, "event": "trace_start"}])
+    s1 = summarize_trace(p1)
+    assert s1["metrics_available"] is False
+    assert s1["llm_calls"] is None and s1["total_tokens"] is None
+
+    # only llm_end -> no root agent run
+    p2 = tmp_path / "llm_only.jsonl"
+    _write_events(p2, [{**base, "event": "llm_end", "purpose": "agent_reasoning",
+                        "prompt_tokens": 10, "completion_tokens": 5}])
+    s2 = summarize_trace(p2)
+    assert s2["metrics_available"] is False
+    assert s2["llm_calls"] is None  # never faked as 0/1
+    assert s2["malformed_lines"] == 0  # diagnostics still available
+
+    # only a SUB-agent start -> still no root metrics
+    p3 = tmp_path / "sub_only.jsonl"
+    _write_events(p3, [{**base, "event": "agent_start", "agent_id": "sub_12345678",
+                        "parent_agent_id": "main", "parent_tool_call_id": "c"}])
+    s3 = summarize_trace(p3)
+    assert s3["metrics_available"] is False
+    assert s3["llm_calls"] is None
+
+    # main agent_start -> metrics available
+    p4 = tmp_path / "main_start.jsonl"
+    _write_events(p4, [{**base, "event": "agent_start", "agent_id": "main"}])
+    s4 = summarize_trace(p4)
+    assert s4["metrics_available"] is True
+    assert s4["llm_calls"] == 0  # real count (no llm events), not None
+    assert s4["trace_complete"] is False  # no main agent_end yet
+
+
+def test_subagent_id_format(tmp_path):
+    """Auto-generated sub-agent ids are 'sub_' + >= 8 hex chars, never 'main'."""
+    from corecoder.tools.agent import AgentTool
+    from corecoder.tools.grep import GrepTool
+    from corecoder.tools.read import ReadFileTool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hi\n")
+    agent = Agent(llm=ScriptedSubLLM(), tools=[ReadFileTool(), GrepTool(), AgentTool()],
+                  tool_context=ToolContext(ws), trace=TraceRecorder(tmp_path / "t.jsonl"))
+    assert agent.chat("Use the agent tool to inspect the workspace") == "main done"
+
+    sub_ids = {
+        ev["agent_id"] for ev in read_lines(tmp_path / "t.jsonl")
+        if str(ev.get("agent_id", "")).startswith("sub_")
+    }
+    assert sub_ids  # at least one sub-agent ran
+    for sub_id in sub_ids:
+        assert sub_id != "main"
+        assert sub_id.startswith("sub_")
+        assert len(sub_id[len("sub_"):]) >= 8  # deterministic length check
+        assert sub_id[len("sub_"):].isalnum()  # hex suffix
+    # propagation unchanged
+    s = summarize_trace(tmp_path / "t.jsonl")
+    assert any(sub_id in s["per_agent"] for sub_id in sub_ids)
+    assert s["per_agent"]["main"]["llm_calls"] == 2

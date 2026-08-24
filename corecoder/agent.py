@@ -94,9 +94,9 @@ class Agent:
         # recorder is a no-op, so existing callers are unaffected.
         self.trace = trace or TraceRecorder.null()
         # Trace identity: the main agent is "main"; sub-agents get an
-        # auto-generated "sub_xxxx" id unless one is supplied explicitly.
+        # auto-generated "sub_<32-bit hex>" id unless one is supplied explicitly.
         if agent_id is None:
-            agent_id = "main" if parent_agent_id is None else f"sub_{uuid.uuid4().hex[:4]}"
+            agent_id = "main" if parent_agent_id is None else f"sub_{uuid.uuid4().hex[:8]}"
         self.agent_id = agent_id
         self.parent_agent_id = parent_agent_id
         self.parent_tool_call_id = parent_tool_call_id

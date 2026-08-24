@@ -465,8 +465,24 @@ def summarize_trace(path: str | Path) -> dict:
     trace_id = events[0].get("trace_id")
     trace_ids = {ev.get("trace_id") for ev in events if ev.get("trace_id")}
     schema_version = events[0].get("schema_version") or "unknown"
-    has_agent_start = any(ev.get("event") == "agent_start" for ev in events)
-    has_agent_end = any(ev.get("event") == "agent_end" for ev in events)
+    # Completeness and availability are defined on the ROOT agent ("main")
+    # only: a sub-agent finishing must never mark the whole task trace
+    # complete, and a trace without a root agent_start has no usable metrics.
+    main_start = any(
+        ev.get("event") == "agent_start" and ev.get("agent_id") == "main"
+        for ev in events
+    )
+    main_end = any(
+        ev.get("event") == "agent_end" and ev.get("agent_id") == "main"
+        for ev in events
+    )
+    if not main_start:
+        # Events exist (e.g. only trace_start / llm_end / sub-agent events) but
+        # no root agent run was recorded: metrics are unknown, never fake 0.
+        skeleton = _empty_summary(trace_id, malformed)
+        skeleton["trace_id"] = trace_id
+        skeleton["schema_version"] = schema_version
+        return skeleton
 
     tool_counts: Counter[str] = Counter()
     compression_layers: Counter[str] = Counter()
@@ -549,7 +565,7 @@ def summarize_trace(path: str | Path) -> dict:
         "rounds": rounds,
         "trace_id": trace_id,
         "schema_version": schema_version,
-        "trace_complete": has_agent_start and has_agent_end,
+        "trace_complete": main_start and main_end,
         "metrics_available": True,
         "llm_calls": llm_calls,
         "tool_calls": tool_calls,
