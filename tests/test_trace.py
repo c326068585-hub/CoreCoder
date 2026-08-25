@@ -587,7 +587,7 @@ def test_compression_events_all_layers(tmp_path):
                if ev["event"] == "context_compress"]
     assert "hard_collapse" in layers3
 
-    # every compress event must carry layer + monotonic before/after tokens
+    # every compress event must carry layer + numeric context accounting
     all_events = (
         read_lines(tmp_path / "snip.jsonl")
         + read_lines(tmp_path / "sum.jsonl")
@@ -595,8 +595,12 @@ def test_compression_events_all_layers(tmp_path):
     )
     comps = [ev for ev in all_events if ev["event"] == "context_compress"]
     for ev in comps:
-        assert set(ev["metadata"]) == {"layer", "before_tokens", "after_tokens"}
-        assert ev["metadata"]["before_tokens"] >= ev["metadata"]["after_tokens"]
+        meta = ev["metadata"]
+        assert meta["layer"] in {"tool_snip", "summarize", "hard_collapse"}
+        assert meta["max_context_tokens"] == 2000
+        assert meta["estimated_tokens_before"] >= meta["estimated_tokens_after"]
+        for key in ("message_tokens", "system_tokens", "tool_schema_tokens"):
+            assert key in meta and isinstance(meta[key], int)
 
 
 def test_no_compression_no_events(tmp_path):

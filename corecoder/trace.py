@@ -441,6 +441,10 @@ def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
         "approval_count": None,
         "parallel_batches": None,
         "serial_batches": None,
+        "read_file_calls": None,
+        "unique_files_read": None,
+        "repeat_file_reads": None,
+        "repeat_read_ratio": None,
         "per_agent": None,
         "errors": {"count": 0, "by_category": {}, "first": []},
         "trace_id_conflict": False,
@@ -469,6 +473,15 @@ def _merge_cost_modes(modes: set[str]) -> str:
     if modes == {"unavailable"}:
         return "unavailable"
     return "upper_bound"
+
+
+def _normalize_read_path(path: str) -> str:
+    """Normalize a file_path for internal dedup only.
+
+    Handles "./foo.py" vs "foo.py" vs "a/../foo.py". Never resolves to an
+    absolute machine path and is never emitted into reports.
+    """
+    return os.path.normpath(path.replace("\\", "/"))
 
 
 def summarize_trace(path: str | Path) -> dict:
@@ -529,6 +542,7 @@ def summarize_trace(path: str | Path) -> dict:
     first_errors: list[dict] = []
     per_agent_calls: Counter[str] = Counter()
     per_agent_tools: Counter[str] = Counter()
+    read_paths: list[str] = []
 
     llm_calls = 0
     reasoning_llm_calls = 0
@@ -579,6 +593,11 @@ def summarize_trace(path: str | Path) -> dict:
             per_agent_tools[agent] += 1
             tool_counts[str(ev.get("tool_name") or "?")] += 1
             tool_latency += float(ev.get("latency_ms") or 0.0)
+        elif event == "tool_start" and ev.get("tool_name") == "read_file":
+            safe = (ev.get("metadata") or {}).get("safe_args") or {}
+            file_path = safe.get("file_path")
+            if isinstance(file_path, str) and file_path:
+                read_paths.append(_normalize_read_path(file_path))
         elif event == "llm_retry":
             retry_count += 1
         elif event == "context_compress":
@@ -606,6 +625,13 @@ def summarize_trace(path: str | Path) -> dict:
         }
         for agent_id in sorted(set(per_agent_calls) | set(per_agent_tools))
     }
+
+    read_file_calls = len(read_paths)
+    unique_files_read = len(set(read_paths))
+    repeat_file_reads = read_file_calls - unique_files_read
+    repeat_read_ratio = (
+        round(repeat_file_reads / read_file_calls, 4) if read_file_calls else None
+    )
 
     return {
         "events": len(events),
@@ -637,6 +663,10 @@ def summarize_trace(path: str | Path) -> dict:
         "approval_count": approval_count,
         "parallel_batches": parallel_batches,
         "serial_batches": serial_batches,
+        "read_file_calls": read_file_calls,
+        "unique_files_read": unique_files_read,
+        "repeat_file_reads": repeat_file_reads,
+        "repeat_read_ratio": repeat_read_ratio,
         "per_agent": per_agent,
         "errors": {
             "count": sum(error_categories.values()),

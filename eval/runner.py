@@ -182,6 +182,10 @@ def _no_trace_metrics() -> dict:
         "approval_count": None,
         "parallel_batches": None,
         "serial_batches": None,
+        "read_file_calls": None,
+        "unique_files_read": None,
+        "repeat_file_reads": None,
+        "repeat_read_ratio": None,
         "errors": {"count": 0, "by_category": {}, "first": []},
         "per_agent": None,
         "malformed_lines": None,
@@ -226,6 +230,10 @@ def _read_trace_metrics(trace_path: Path) -> dict:
         "serial_batches": s["serial_batches"],
         "errors": s["errors"],
         "per_agent": s["per_agent"],
+        "read_file_calls": s["read_file_calls"],
+        "unique_files_read": s["unique_files_read"],
+        "repeat_file_reads": s["repeat_file_reads"],
+        "repeat_read_ratio": s["repeat_read_ratio"],
         "malformed_lines": s["malformed_lines"],
     }
 
@@ -441,6 +449,8 @@ def summarize(results: list[dict]) -> dict:
             "avg_tool_calls": _average(items, "tool_calls"),
             "avg_retry_count": _average(items, "retry_count"),
             "avg_compression_count": _average(items, "compression_count"),
+            "avg_read_file_calls": _average(items, "read_file_calls"),
+            "avg_repeat_read_ratio": _average(items, "repeat_read_ratio"),
             "parallel_batch_total": _sum_available(items, "parallel_batches"),
             "serial_batch_total": _sum_available(items, "serial_batches"),
         }
