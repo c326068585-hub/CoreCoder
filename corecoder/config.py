@@ -44,6 +44,15 @@ class Config:
     # Structured Task Memory: off by default. Enabled when
     # CORECODER_STRUCTURED_MEMORY is "1"/"true".
     structured_memory: bool = False
+    # Tool disclosure: "all" (default; current behavior, every MCP tool is
+    # injected every round) or "progressive" (built-ins always visible, MCP
+    # tools injected via lexical Top-K + search_tools activation).
+    # Set via CORECODER_TOOL_DISCLOSURE. Invalid values fall back to "all".
+    tool_disclosure: str = "all"
+    # Progressive disclosure knobs (only read in progressive mode).
+    mcp_top_k: int = 8            # CORECODER_MCP_TOP_K (1-20)
+    mcp_disclosure_budget_ratio: float = 0.20  # CORECODER_MCP_DISCLOSURE_BUDGET_RATIO
+    mcp_working_set_max: int = 12  # CORECODER_MCP_WORKING_SET_MAX
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -64,6 +73,24 @@ class Config:
             effort = None
         mem_raw = os.getenv("CORECODER_STRUCTURED_MEMORY", "").strip().lower()
         structured_memory = mem_raw in ("1", "true", "yes", "on")
+
+        disclosure = os.getenv("CORECODER_TOOL_DISCLOSURE", "all").strip().lower()
+        if disclosure not in ("all", "progressive"):
+            disclosure = "all"  # invalid -> deterministic fallback (Config style)
+
+        def _int_env(name: str, default: int, lo: int, hi: int) -> int:
+            try:
+                value = int(os.getenv(name, str(default)))
+            except (TypeError, ValueError):
+                return default
+            return max(lo, min(value, hi))
+
+        try:
+            ratio = float(os.getenv("CORECODER_MCP_DISCLOSURE_BUDGET_RATIO", "0.20"))
+        except (TypeError, ValueError):
+            ratio = 0.20
+        ratio = max(0.0, min(ratio, 1.0))
+
         return cls(
             model=os.getenv("CORECODER_MODEL", "gpt-4o"),
             api_key=api_key,
@@ -75,4 +102,8 @@ class Config:
             thinking_mode=thinking,
             reasoning_effort=effort,
             structured_memory=structured_memory,
+            tool_disclosure=disclosure,
+            mcp_top_k=_int_env("CORECODER_MCP_TOP_K", 8, 1, 20),
+            mcp_disclosure_budget_ratio=ratio,
+            mcp_working_set_max=_int_env("CORECODER_MCP_WORKING_SET_MAX", 12, 1, 200),
         )

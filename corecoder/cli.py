@@ -100,7 +100,11 @@ def main():
 
     agent = Agent(llm=llm, tools=tools, max_context_tokens=config.max_context_tokens,
                   approval_handler=_approval_handler, trace=trace,
-                  structured_memory=config.structured_memory)
+                  structured_memory=config.structured_memory,
+                  tool_disclosure=config.tool_disclosure,
+                  mcp_top_k=config.mcp_top_k,
+                  mcp_disclosure_budget_ratio=config.mcp_disclosure_budget_ratio,
+                  mcp_working_set_max=config.mcp_working_set_max)
 
     # resume saved session
     if args.resume:

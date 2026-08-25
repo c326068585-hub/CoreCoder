@@ -25,8 +25,11 @@ from .tools.base import (
 )
 from .tools.context import ToolContext
 from .tools.agent import AgentTool
+from .tools.search import ToolSearchIndex, _is_mcp_tool
+from .tools.search_tools import SearchToolsTool
+from .tools.working_set import MCPWorkingSet
 from .prompt import system_prompt
-from .context import ContextManager
+from .context import ContextManager, estimate_context_tokens
 from .approval import ApprovalRequest, ApprovalRequired
 from .memory import StructuredTaskMemory
 from .trace import (
@@ -90,6 +93,10 @@ class Agent:
         parent_agent_id: str | None = None,
         parent_tool_call_id: str | None = None,
         structured_memory: bool = False,
+        tool_disclosure: str = "all",
+        mcp_top_k: int = 8,
+        mcp_disclosure_budget_ratio: float = 0.20,
+        mcp_working_set_max: int = 12,
     ):
         self.llm = llm
         # Tracing is configured exclusively through the Agent; a disabled
@@ -114,18 +121,42 @@ class Agent:
             self.llm.trace_parent_agent_id = self.parent_agent_id
             self.llm.trace_parent_tool_call_id = self.parent_tool_call_id
         self.tool_context = tool_context or ToolContext.default()
+        # Tool disclosure: "all" (default; identical to previous behavior) or
+        # "progressive" (built-ins always visible, MCP via lexical Top-K +
+        # search_tools activation). Invalid values fall back to "all".
+        self.tool_disclosure_mode = (
+            "progressive" if tool_disclosure == "progressive" else "all"
+        )
+        self._disclosure_enabled = self.tool_disclosure_mode == "progressive"
+        self.mcp_top_k = max(1, min(int(mcp_top_k), 20))
+        self.mcp_disclosure_budget_ratio = max(0.0, min(float(mcp_disclosure_budget_ratio), 1.0))
+        self.mcp_working_set_max = max(1, int(mcp_working_set_max))
+        # Progressive disclosure state (progressive mode only).
+        self.task_objective = ""
+        self.working_set: MCPWorkingSet | None = None
+        self._tool_search_index: ToolSearchIndex | None = None
+        self._search_tool: SearchToolsTool | None = None
+        self._mcp_fast_path = False
+        self._mcp_initial_selected = 0
+        self._last_active_mcp_count = -1
+
         source_tools = tools if tools is not None else DEFAULT_REGISTRY.all_tools()
+        source_tools = list(source_tools)
+        if self._disclosure_enabled:
+            # search_tools is an internal capability of progressive mode.
+            source_tools.append(SearchToolsTool())
         self.tools = [tool.with_context(self.tool_context) for tool in source_tools]
-        # Active tool collection: the single source of truth for what the
-        # model sees each round (system-prompt inventory + tools parameter).
-        # Phase 3B keeps ALL tools active (built-ins + MCP). A later phase may
-        # replace this with a filtered working set without touching the loop.
-        self.active_tools = self.tools
         self.messages: list[dict] = []
         self.context = ContextManager(max_tokens=max_context_tokens, trace=self.trace)
+        self._setup_progressive_disclosure()
+        # Active tool collection: the single source of truth for what the
+        # model sees each round (system-prompt inventory + tools parameter).
+        # ALL mode keeps every tool active; progressive mode refreshes it per
+        # round from the working set (see _refresh_active_tools).
+        self.active_tools = self._get_active_tools()
         self.max_rounds = max_rounds
         self._round = 0
-        self._system = system_prompt(self.active_tools, cwd=self.tool_context.cwd)
+        self._system = self._build_system(self.active_tools)
         self._approval_handler = approval_handler
         self._approval_lock = threading.Lock()
         self._scheduler_stats = SchedulerStats()
@@ -156,6 +187,19 @@ class Agent:
             **fields,
         )
 
+    def _build_system(self, active_tools: list[Tool]) -> str:
+        """System prompt for the current active tool collection.
+
+        Progressive mode appends a generic fallback hint (never lists hidden
+        tools, never mentions any benchmark task)."""
+        prompt = system_prompt(active_tools, cwd=str(self.tool_context.cwd))
+        if self._disclosure_enabled:
+            prompt += (
+                "\n\nWhen the required external capability is not currently "
+                "available, use search_tools to discover additional MCP tools."
+            )
+        return prompt
+
     def _effective_system(self) -> str:
         """Base system prompt plus the pinned memory section (if enabled)."""
         if self.memory is None:
@@ -179,6 +223,134 @@ class Agent:
     def _tool_schemas(self) -> list[dict]:
         return [t.schema() for t in self.active_tools]
 
+    # -- progressive tool disclosure -----------------------------------------
+
+    def _setup_progressive_disclosure(self) -> None:
+        """Build the MCP index, working set, and search_tools binding."""
+        self._mcp_tools = [t for t in self.tools if _is_mcp_tool(t)]
+        self._mcp_registry_tool_count = len(self._mcp_tools)
+        if not self._disclosure_enabled or not self._mcp_tools:
+            return
+        self._tool_search_index = ToolSearchIndex()
+        self._tool_search_index.add_all(self._mcp_tools)
+        self.working_set = MCPWorkingSet(max_size=self.mcp_working_set_max)
+        for tool in self.tools:
+            if isinstance(tool, SearchToolsTool):
+                tool.bind(self._tool_search_index, self.working_set)
+                self._search_tool = tool
+                break
+        # Small-catalog fast path: when the complete MCP static overhead
+        # (schemas + system inventory, MCP part only) fits inside the
+        # disclosure budget, every MCP tool is active and no bound applies.
+        overhead = self._mcp_static_overhead()
+        self._mcp_fast_path = (
+            overhead <= self.context.max_tokens * self.mcp_disclosure_budget_ratio
+        )
+        if self._mcp_fast_path:
+            self.working_set.max_size = max(
+                self.working_set.max_size, len(self._mcp_tools)
+            )
+            for tool in self._mcp_tools:
+                self.working_set.add(tool)
+
+    def _mcp_static_overhead(self) -> int:
+        """Estimated tokens for ALL MCP tools (schemas + system inventory).
+
+        Built-in tools are always visible and deliberately excluded: the
+        disclosure budget compares only the MCP part.
+        """
+        if not self._mcp_tools:
+            return 0
+        schemas = [t.schema() for t in self._mcp_tools]
+        prompt = system_prompt(self._mcp_tools, cwd=str(self.tool_context.cwd))
+        est = estimate_context_tokens([], system_prompt=prompt, tools=schemas)
+        return est["estimated_context_tokens"]
+
+    def _get_active_tools(self) -> list[Tool]:
+        """The exact tool collection exposed to the model this round."""
+        if not self._disclosure_enabled:
+            return self.tools
+        builtins = [t for t in self.tools if not _is_mcp_tool(t)]
+        mcp_active = (
+            self.working_set.active_tools() if self.working_set is not None else []
+        )
+        return builtins + mcp_active
+
+    def _refresh_active_tools(self) -> None:
+        """Rebuild active_tools + system prompt; emit size telemetry."""
+        self.active_tools = self._get_active_tools()
+        self._system = self._build_system(self.active_tools)
+        if self._disclosure_enabled and self.working_set is not None:
+            count = len(self.working_set.names)
+            if count != self._last_active_mcp_count:
+                self._last_active_mcp_count = count
+                self._trace_event(
+                    "working_set_update",
+                    metadata={"mcp_active_count": count},
+                )
+
+    def _initial_retrieval(self) -> None:
+        """Seed the working set from the task objective (once per chat)."""
+        if not self._disclosure_enabled or self.working_set is None:
+            return
+        if self._mcp_fast_path:
+            return  # all MCP already active
+        hits = self._tool_search_index.search(self.task_objective, top_k=self.mcp_top_k)
+        activated = 0
+        for tool in hits:
+            if self.working_set.add(tool):
+                activated += 1
+        self._mcp_initial_selected = activated
+        self._trace_event(
+            "tool_search",
+            metadata={
+                "query_length": len(self.task_objective),
+                "result_count": len(hits),
+                "activated_count": activated,
+                "miss": activated == 0,
+            },
+        )
+
+    def _apply_search_results(self, tc) -> None:
+        """Activate the tools returned by a search_tools call + telemetry."""
+        if (
+            not self._disclosure_enabled
+            or self._search_tool is None
+            or self.working_set is None
+        ):
+            return
+        query = str(tc.arguments.get("query", "")) if tc.arguments else ""
+        hits = list(self._search_tool.last_results)
+        activated = 0
+        for tool in hits:
+            if self.working_set.add(tool):
+                activated += 1
+        self._trace_event(
+            "tool_search",
+            metadata={
+                "query_length": len(query),
+                "result_count": len(hits),
+                "activated_count": activated,
+                "miss": activated == 0,
+            },
+        )
+
+    def _disclosure_telemetry(self) -> dict:
+        """Numbers-only disclosure telemetry for agent_start/agent_end."""
+        return {
+            "tool_disclosure_mode": self.tool_disclosure_mode,
+            "mcp_registry_tool_count": self._mcp_registry_tool_count,
+            "mcp_top_k": self.mcp_top_k,
+            "mcp_working_set_max": self.mcp_working_set_max,
+            "mcp_fast_path_all": self._mcp_fast_path,
+            "mcp_initial_selected_count": self._mcp_initial_selected,
+            "mcp_active_tool_count": (
+                len(self.working_set.names)
+                if self.working_set is not None
+                else self._mcp_registry_tool_count
+            ),
+        }
+
     def chat(
         self,
         user_input: str,
@@ -190,12 +362,19 @@ class Agent:
         self._round = 0
         # Privacy-first: input text is hashed by default; a redacted preview is
         # only recorded when content tracing is explicitly enabled.
+        self.task_objective = user_input
+        if self._disclosure_enabled:
+            # Seed the working set from the task objective (once per chat);
+            # hidden tools are never revealed, only selected.
+            self._initial_retrieval()
+            self._refresh_active_tools()
         agent_meta = {
             "model": getattr(self.llm, "model", None),
             "max_rounds": self.max_rounds,
             "input_len": len(user_input),
             "input_hash": TraceRedactor.content_hash(user_input),
             "memory_enabled": self.structured_memory_enabled,
+            **self._disclosure_telemetry(),
         }
         if self.trace.content_enabled:
             agent_meta["input_preview"] = TraceRedactor.redact_text(
@@ -229,6 +408,11 @@ class Agent:
 
             for _ in range(self.max_rounds):
                 self._round += 1
+                if self._disclosure_enabled:
+                    # Rebuild active tools (eviction happens here, at the
+                    # round boundary, never mid-round) so schemas, system
+                    # inventory and context accounting stay in sync.
+                    self._refresh_active_tools()
                 self._trace_event("round_start")
 
                 resp = self.llm.chat(
@@ -243,7 +427,10 @@ class Agent:
                 if not resp.tool_calls:
                     self.messages.append(resp.message)
                     self._trace_event("round_end")
-                    self._trace_event("agent_end", status="ok")
+                    self._trace_event(
+                        "agent_end", status="ok",
+                        metadata=self._disclosure_telemetry(),
+                    )
                     return resp.content
 
                 # Tool calls are grouped into safe execution batches. Consecutive
@@ -266,7 +453,10 @@ class Agent:
                 _maybe_compress()
                 self._trace_event("round_end")
 
-            self._trace_event("agent_end", status="max_rounds")
+            self._trace_event(
+                "agent_end", status="max_rounds",
+                metadata=self._disclosure_telemetry(),
+            )
             return "(reached maximum tool-call rounds)"
         except Exception as e:
             self._trace_event(
@@ -277,7 +467,10 @@ class Agent:
                     "error": str(e)[:500],
                 },
             )
-            self._trace_event("agent_end", status="error")
+            self._trace_event(
+                "agent_end", status="error",
+                metadata=self._disclosure_telemetry(),
+            )
             raise
 
     def _exec_tool(self, tc) -> str:
@@ -285,9 +478,22 @@ class Agent:
         # Bind the tool_call_id to this execution context so tools (e.g.
         # AgentTool) can learn which call triggered them, thread-safely.
         with active_tool_call(tc.id):
-            tool = next((t for t in self.tools if t.name == tc.name), None)
+            # Progressive mode only executes tools currently exposed to the
+            # model (the active set); a hidden MCP tool is never auto-run
+            # straight from the registry. ALL mode keeps the old behavior.
+            executable = (
+                self.active_tools if self._disclosure_enabled else self.tools
+            )
+            tool = next((t for t in executable if t.name == tc.name), None)
             if tool is None:
-                return f"Error: unknown tool '{tc.name}'"
+                message = f"Error: unknown tool '{tc.name}'"
+                if self._disclosure_enabled:
+                    # Progressive mode never auto-executes hidden tools: the
+                    # model must discover them via search_tools first.
+                    message += (
+                        "\nUse search_tools to discover unavailable MCP tools."
+                    )
+                return message
             try:
                 return tool.execute(**tc.arguments)
             except ApprovalRequired as req:
@@ -503,6 +709,17 @@ class Agent:
         result = self._exec_tool(tc)
         elapsed = time.monotonic() - started_at
         status, error_category = classify_tool_result(result)
+        # Progressive disclosure: a search_tools call activates its hits for
+        # the next round; a successfully used MCP tool is retained.
+        if self._disclosure_enabled and tc.name == "search_tools":
+            self._apply_search_results(tc)
+        if (
+            self._disclosure_enabled
+            and self.working_set is not None
+            and status == "ok"
+            and self.working_set.contains(tc.name)
+        ):
+            self.working_set.mark_used(tc.name)
         latency_ms = elapsed * 1000
         # Privacy-first: only hashes by default. A redacted preview (max 2 KB)
         # is recorded only when content tracing is explicitly enabled.

@@ -449,6 +449,19 @@ def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
         "memory_update_count": 0,
         "memory_extract_failures": 0,
         "memory_peak_estimated_tokens": None,
+        # tool disclosure telemetry (numbers only, no prompt text)
+        "tool_disclosure_mode": "all",
+        "mcp_registry_tool_count": None,
+        "mcp_top_k": None,
+        "mcp_working_set_max": None,
+        "mcp_fast_path_all": None,
+        "mcp_initial_selected_count": None,
+        "tool_search_calls": 0,
+        "tool_search_results_total": 0,
+        "tool_search_misses": 0,
+        "mcp_tools_activated": 0,
+        "mcp_working_set_peak": None,
+        "mcp_active_tool_count_peak": None,
         "per_agent": None,
         "errors": {"count": 0, "by_category": {}, "first": []},
         "trace_id_conflict": False,
@@ -549,6 +562,45 @@ def summarize_trace(path: str | Path) -> dict:
         ),
         default=0,
     )
+    # tool disclosure telemetry (numbers only, never prompt/query text)
+    disclosure = {}
+    for ev in events:
+        if ev.get("event") == "agent_start":
+            disclosure = ev.get("metadata") or {}
+            break
+    tool_disclosure_mode = str(
+        disclosure.get("tool_disclosure_mode", "all")
+    )
+    mcp_registry_tool_count = disclosure.get("mcp_registry_tool_count")
+    mcp_top_k = disclosure.get("mcp_top_k")
+    mcp_working_set_max = disclosure.get("mcp_working_set_max")
+    mcp_fast_path_all = disclosure.get("mcp_fast_path_all")
+    mcp_initial_selected_count = disclosure.get("mcp_initial_selected_count")
+    tool_search_calls = 0
+    tool_search_results_total = 0
+    tool_search_misses = 0
+    mcp_tools_activated = 0
+    working_set_sizes: list[int] = []
+    for ev in events:
+        if ev.get("event") != "tool_search":
+            continue
+        meta = ev.get("metadata") or {}
+        tool_search_calls += 1
+        tool_search_results_total += int(meta.get("result_count") or 0)
+        tool_search_misses += int(bool(meta.get("miss")))
+        mcp_tools_activated += int(meta.get("activated_count") or 0)
+    for ev in events:
+        if ev.get("event") != "working_set_update":
+            continue
+        size = int((ev.get("metadata") or {}).get("mcp_active_count") or 0)
+        working_set_sizes.append(size)
+    mcp_working_set_peak = max(working_set_sizes) if working_set_sizes else None
+    if tool_disclosure_mode == "progressive":
+        # Peak MCP tools exposed to the model == peak working-set size.
+        mcp_active_tool_count_peak = mcp_working_set_peak
+    else:
+        # ALL mode: every MCP tool is always active.
+        mcp_active_tool_count_peak = mcp_registry_tool_count
     if not main_start:
         # Events exist (e.g. only trace_start / llm_end / sub-agent events) but
         # no root agent run was recorded: metrics are unknown, never fake 0.
@@ -694,6 +746,18 @@ def summarize_trace(path: str | Path) -> dict:
         "memory_peak_estimated_tokens": (
             memory_peak_estimated_tokens if memory_enabled else None
         ),
+        "tool_disclosure_mode": tool_disclosure_mode,
+        "mcp_registry_tool_count": mcp_registry_tool_count,
+        "mcp_top_k": mcp_top_k,
+        "mcp_working_set_max": mcp_working_set_max,
+        "mcp_fast_path_all": mcp_fast_path_all,
+        "mcp_initial_selected_count": mcp_initial_selected_count,
+        "tool_search_calls": tool_search_calls,
+        "tool_search_results_total": tool_search_results_total,
+        "tool_search_misses": tool_search_misses,
+        "mcp_tools_activated": mcp_tools_activated,
+        "mcp_working_set_peak": mcp_working_set_peak,
+        "mcp_active_tool_count_peak": mcp_active_tool_count_peak,
         "per_agent": per_agent,
         "errors": {
             "count": sum(error_categories.values()),

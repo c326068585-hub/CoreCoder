@@ -18,6 +18,7 @@ from .base import (
     get_active_tool_call_id,
 )
 from ..approval import ApprovalRequest, ApprovalRequired
+from .search_tools import SearchToolsTool
 
 
 class AgentTool(Tool):
@@ -113,6 +114,7 @@ class AgentTool(Tool):
             child_tools = [
                 tool for tool in parent.tools
                 if tool.name != "agent"
+                and not isinstance(tool, SearchToolsTool)
                 and tool.concurrency_mode == ConcurrencyMode.READ_ONLY
             ]
             child_task = (
@@ -122,7 +124,10 @@ class AgentTool(Tool):
             )
             child_context = parent.tool_context.child(share_changes=False)
         elif mode == "standard":
-            child_tools = [tool for tool in parent.tools if tool.name != "agent"]
+            child_tools = [
+                tool for tool in parent.tools
+                if tool.name != "agent" and not isinstance(tool, SearchToolsTool)
+            ]
             child_task = task
             child_context = parent.tool_context.child(share_changes=True)
 
@@ -140,6 +145,10 @@ class AgentTool(Tool):
             trace=parent.trace,
             parent_agent_id=parent.agent_id,
             parent_tool_call_id=get_active_tool_call_id(),
+            tool_disclosure=parent.tool_disclosure_mode,
+            mcp_top_k=parent.mcp_top_k,
+            mcp_disclosure_budget_ratio=parent.mcp_disclosure_budget_ratio,
+            mcp_working_set_max=parent.mcp_working_set_max,
         )
 
         try:
@@ -215,7 +224,8 @@ class AgentTool(Tool):
                     restrict_to_workspace=True,
                 )
                 child_tools = [
-                    tool for tool in parent.tools if tool.name != "agent"
+                    tool for tool in parent.tools
+                    if tool.name != "agent" and not isinstance(tool, SearchToolsTool)
                 ]
                 sub = Agent(
                     llm=self._child_llm(parent.llm),
@@ -228,6 +238,10 @@ class AgentTool(Tool):
                     trace=parent.trace,
                     parent_agent_id=parent.agent_id,
                     parent_tool_call_id=get_active_tool_call_id(),
+                    tool_disclosure=parent.tool_disclosure_mode,
+                    mcp_top_k=parent.mcp_top_k,
+                    mcp_disclosure_budget_ratio=parent.mcp_disclosure_budget_ratio,
+                    mcp_working_set_max=parent.mcp_working_set_max,
                 )
                 result = sub.chat(
                     "[Isolated write sub-agent] Work only inside the disposable "
