@@ -3,14 +3,26 @@
 Connects to MCP servers via stdio transport, discovers tools dynamically,
 and wraps them as CoreCoder Tool instances. Servers are configured in
 ``~/.corecoder/mcp.json``. If no config exists, MCP is silently skipped.
+
+Transport model (protocol-safe, no busy loop):
+
+    stdin writer  --(JSON-RPC line)-->  server subprocess
+    server       --(JSON-RPC line)-->  dedicated reader thread
+        reader thread routes responses to pending requests by ``id``,
+        discards notifications (counted), and wakes all pending requests
+        with a typed error when the process exits or emits malformed JSON.
+
+Requests wait on a per-request queue with a timeout, so a hung server can
+never block the agent forever.
 """
 
+import atexit
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
-import atexit
 import threading
 from pathlib import Path
 
@@ -19,6 +31,26 @@ from .base import ConcurrencyMode, Tool
 # Canonical tool names may only contain these characters so they stay
 # compatible with API providers that restrict tool-name characters.
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+# Default per-request timeout in seconds (used when a server config does
+# not declare its own ``timeout``).
+MCP_DEFAULT_TIMEOUT = 30.0
+
+
+class MCPError(Exception):
+    """Base class for MCP transport errors."""
+
+
+class MCPTimeoutError(MCPError):
+    """A request did not receive its response within the timeout."""
+
+
+class MCPProtocolError(MCPError):
+    """The server violated the JSON-RPC line protocol (e.g. invalid JSON)."""
+
+
+class MCPProcessError(MCPError):
+    """The server process exited or its stdio pipes closed unexpectedly."""
 
 
 def _sanitize_name(name: str) -> str:
@@ -33,11 +65,28 @@ def _sanitize_name(name: str) -> str:
 
 
 class MCPServer:
-    """Manages one MCP server subprocess via JSON-RPC over stdio."""
+    """Manages one MCP server subprocess via JSON-RPC over stdio.
 
-    def __init__(self, name: str, command: str, args: list[str], env: dict | None = None):
+    A dedicated reader thread consumes stdout JSON lines; responses are
+    routed to pending requests by ``id``, notifications are discarded and
+    counted, and every request waits on its own queue with a timeout.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        command: str,
+        args: list[str],
+        env: dict | None = None,
+        timeout: float = MCP_DEFAULT_TIMEOUT,
+    ):
         self.name = name
-        self._lock = threading.Lock()
+        self.timeout = float(timeout)
+        self._write_lock = threading.Lock()
+        self._pending: dict[int, queue.Queue] = {}
+        self._pending_lock = threading.Lock()
+        self._closed = False
+        self.notification_count = 0
         self._id = 0
         self._tools: list[dict] = []
 
@@ -55,26 +104,37 @@ class MCPServer:
                 env=full_env,
             )
         except FileNotFoundError:
-            raise RuntimeError(f"MCP server '{name}': command '{command}' not found")
+            raise MCPProcessError(f"MCP server '{name}': command '{command}' not found")
 
         atexit.register(self.close)
 
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name=f"mcp-reader-{name}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
         try:
-            result = self._send_request("initialize", {
+            resp = self._request("initialize", {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
                 "clientInfo": {"name": "CoreCoder", "version": "0.3.0"},
             })
-            if "error" in result:
-                raise RuntimeError(f"initialize failed: {result['error']}")
+            if "error" in resp:
+                raise MCPProtocolError(
+                    f"initialize failed: {resp['error']}"
+                )
 
             self._send_notification("notifications/initialized", {})
 
-            tools_result = self._send_request("tools/list", {})
-            if "error" in tools_result:
-                raise RuntimeError(f"tools/list failed: {tools_result['error']}")
+            tools_resp = self._request("tools/list", {})
+            if "error" in tools_resp:
+                raise MCPProtocolError(
+                    f"tools/list failed: {tools_resp['error']}"
+                )
 
-            self._tools = tools_result.get("tools", [])
+            self._tools = tools_resp.get("result", {}).get("tools", [])
         except Exception:
             self.close()
             raise
@@ -83,14 +143,16 @@ class MCPServer:
         return list(self._tools)
 
     def call_tool(self, name: str, arguments: dict) -> str:
-        result = self._send_request("tools/call", {
+        """Call one remote tool. Typed MCP errors propagate to the caller."""
+        resp = self._request("tools/call", {
             "name": name,
             "arguments": arguments,
         })
-        if "error" in result:
-            return f"Error: MCP tool '{name}': {result['error']}"
+        if "error" in resp:
+            return f"Error: MCP tool '{name}': {resp['error']}"
 
-        content = result.get("content", [])
+        payload = resp.get("result", {})
+        content = payload.get("content", [])
         if not isinstance(content, list):
             return str(content)
 
@@ -108,57 +170,138 @@ class MCPServer:
         return "\n".join(parts) if parts else "(empty result)"
 
     def close(self):
-        try:
-            proc = getattr(self, "_proc", None)
-            if proc is None:
-                return
-            if proc.poll() is not None:
-                return
+        """Terminate the subprocess, wake pending requests, join the reader.
+
+        Idempotent; never leaves a zombie process behind.
+        """
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        self._fail_all_pending(
+            MCPProcessError(f"MCP server '{self.name}' was closed")
+        )
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        except Exception:
-            pass
+        thread = getattr(self, "_reader_thread", None)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5)
 
-    def _send_request(self, method: str, params: dict) -> dict:
-        with self._lock:
+    # -- request/response plumbing -----------------------------------------
+
+    def _request(self, method: str, params: dict,
+                 timeout: float | None = None) -> dict:
+        """Send one JSON-RPC request and wait for its response.
+
+        Raises MCPTimeoutError / MCPProtocolError / MCPProcessError on
+        transport failure; returns the raw response dict otherwise (callers
+        check the ``error`` key).
+        """
+        timeout = self.timeout if timeout is None else float(timeout)
+        with self._write_lock:
+            if self._closed:
+                raise MCPProcessError(f"MCP server '{self.name}' is closed")
             self._id += 1
-            req = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
-            self._write_line(json.dumps(req))
+            req_id = self._id
+            box: queue.Queue = queue.Queue(maxsize=1)
+            with self._pending_lock:
+                self._pending[req_id] = box
+            self._write_line(json.dumps({
+                "jsonrpc": "2.0", "id": req_id, "method": method, "params": params,
+            }))
 
-            while True:
-                line = self._read_line()
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    raise RuntimeError(f"MCP server '{self.name}' sent invalid JSON: {line[:200]}")
-
-                if msg.get("id") == self._id:
-                    return msg
+        try:
+            msg = box.get(timeout=timeout)
+        except queue.Empty:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise MCPTimeoutError(
+                f"MCP server '{self.name}': request '{method}' timed out "
+                f"after {timeout:.1f}s"
+            )
+        if isinstance(msg, Exception):
+            raise msg
+        return msg
 
     def _send_notification(self, method: str, params: dict):
-        with self._lock:
-            msg = {"jsonrpc": "2.0", "method": method, "params": params}
-            self._write_line(json.dumps(msg))
+        with self._write_lock:
+            if self._closed:
+                return
+            self._write_line(json.dumps({
+                "jsonrpc": "2.0", "method": method, "params": params,
+            }))
 
     def _write_line(self, text: str):
         try:
             self._proc.stdin.write(text + "\n")
             self._proc.stdin.flush()
         except (BrokenPipeError, OSError) as e:
-            raise RuntimeError(f"MCP server '{self.name}' closed stdin: {e}")
+            raise MCPProcessError(
+                f"MCP server '{self.name}' stdin closed: {e}"
+            )
 
-    def _read_line(self) -> str:
-        try:
-            line = self._proc.stdout.readline()
+    def _read_loop(self):
+        """Dedicated stdout reader: route responses, drop notifications."""
+        while True:
+            try:
+                line = self._proc.stdout.readline()
+            except (OSError, ValueError):
+                line = ""
             if not line:
-                raise RuntimeError(f"MCP server '{self.name}' closed unexpectedly")
-            return line.rstrip("\n")
-        except (BrokenPipeError, OSError) as e:
-            raise RuntimeError(f"MCP server '{self.name}' read error: {e}")
+                # EOF: process exited or its stdout closed.
+                self._fail_all_pending(
+                    MCPProcessError(
+                        f"MCP server '{self.name}' closed unexpectedly"
+                    )
+                )
+                break
+            line = line.rstrip("\n")
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                # A malformed line can never satisfy a pending request; fail
+                # deterministically instead of pretending it is a response.
+                self._fail_all_pending(
+                    MCPProtocolError(
+                        f"MCP server '{self.name}' sent invalid JSON: "
+                        f"{line[:200]!r}"
+                    )
+                )
+                continue
+            if not isinstance(msg, dict):
+                self._fail_all_pending(
+                    MCPProtocolError(
+                        f"MCP server '{self.name}' sent a non-object message"
+                    )
+                )
+                continue
+            msg_id = msg.get("id")
+            if msg_id is None:
+                # Notification (JSON-RPC messages without an id): drop it.
+                with self._pending_lock:
+                    self.notification_count += 1
+                continue
+            with self._pending_lock:
+                box = self._pending.pop(msg_id, None)
+            if box is not None:
+                box.put(msg)
+
+    def _fail_all_pending(self, error: Exception):
+        """Wake every pending request with a typed transport error."""
+        with self._pending_lock:
+            boxes = list(self._pending.values())
+            self._pending.clear()
+        for box in boxes:
+            box.put(error)
 
 
 class MCPTool(Tool):
@@ -196,8 +339,17 @@ class MCPTool(Tool):
         })
 
     def execute(self, **kwargs) -> str:
+        """Run the remote tool. Typed transport errors become distinct
+        Agent-visible error strings; the typed error remains available for
+        tracing/tests at the MCPServer layer."""
         try:
             return self._server.call_tool(self.remote_name, kwargs)
+        except MCPTimeoutError as e:
+            return f"Error: MCP tool timed out: {self.canonical_name}: {e}"
+        except MCPProtocolError as e:
+            return f"Error: MCP tool protocol error: {self.canonical_name}: {e}"
+        except MCPProcessError as e:
+            return f"Error: MCP tool process error: {self.canonical_name}: {e}"
         except Exception as e:
             return f"Error: MCP tool '{self.canonical_name}': {e}"
 
@@ -243,8 +395,21 @@ def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
             )
             concurrency_cfg = {}
 
+        # Per-server request timeout (seconds); invalid values fall back to
+        # the module default with an explicit warning.
+        timeout = server_cfg.get("timeout", MCP_DEFAULT_TIMEOUT)
         try:
-            server = MCPServer(name, command, args, env)
+            timeout = float(timeout)
+        except (TypeError, ValueError):
+            print(
+                f"[MCP] Warning: server '{name}' has invalid timeout "
+                f"{server_cfg.get('timeout')!r}; using {MCP_DEFAULT_TIMEOUT}",
+                file=sys.stderr,
+            )
+            timeout = MCP_DEFAULT_TIMEOUT
+
+        try:
+            server = MCPServer(name, command, args, env, timeout=timeout)
         except Exception as e:
             print(f"[MCP] Warning: failed to start server '{name}': {e}", file=sys.stderr)
             continue

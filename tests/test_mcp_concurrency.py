@@ -20,7 +20,7 @@ class FakeMCPServer:
         },
     ]
 
-    def __init__(self, name, command, args, env=None):
+    def __init__(self, name, command, args, env=None, timeout=None):
         self.name = name
 
     def tools(self):
