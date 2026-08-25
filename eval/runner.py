@@ -186,6 +186,10 @@ def _no_trace_metrics() -> dict:
         "unique_files_read": None,
         "repeat_file_reads": None,
         "repeat_read_ratio": None,
+        "memory_enabled": False,
+        "memory_update_count": 0,
+        "memory_extract_failures": 0,
+        "memory_peak_estimated_tokens": None,
         "errors": {"count": 0, "by_category": {}, "first": []},
         "per_agent": None,
         "malformed_lines": None,
@@ -234,6 +238,10 @@ def _read_trace_metrics(trace_path: Path) -> dict:
         "unique_files_read": s["unique_files_read"],
         "repeat_file_reads": s["repeat_file_reads"],
         "repeat_read_ratio": s["repeat_read_ratio"],
+        "memory_enabled": s["memory_enabled"],
+        "memory_update_count": s["memory_update_count"],
+        "memory_extract_failures": s["memory_extract_failures"],
+        "memory_peak_estimated_tokens": s["memory_peak_estimated_tokens"],
         "malformed_lines": s["malformed_lines"],
     }
 

@@ -28,6 +28,7 @@ from .tools.agent import AgentTool
 from .prompt import system_prompt
 from .context import ContextManager
 from .approval import ApprovalRequest, ApprovalRequired
+from .memory import StructuredTaskMemory
 from .trace import (
     TraceRecorder,
     TraceRedactor,
@@ -88,6 +89,7 @@ class Agent:
         agent_id: str | None = None,
         parent_agent_id: str | None = None,
         parent_tool_call_id: str | None = None,
+        structured_memory: bool = False,
     ):
         self.llm = llm
         # Tracing is configured exclusively through the Agent; a disabled
@@ -100,6 +102,11 @@ class Agent:
         self.agent_id = agent_id
         self.parent_agent_id = parent_agent_id
         self.parent_tool_call_id = parent_tool_call_id
+        # Structured Task Memory: off by default; Agent-local state, never
+        # shared with sub-agents (each sub-agent owns its own memory).
+        self.structured_memory_enabled = structured_memory
+        self.memory: StructuredTaskMemory | None = None
+        self._last_memory_revision = 0
         if hasattr(self.llm, "trace"):
             self.llm.trace = self.trace
         if hasattr(self.llm, "trace_agent_id"):
@@ -144,8 +151,25 @@ class Agent:
             **fields,
         )
 
+    def _effective_system(self) -> str:
+        """Base system prompt plus the pinned memory section (if enabled)."""
+        if self.memory is None:
+            return self._system
+        rendered = self.memory.render()
+        if rendered:
+            return (
+                self._system
+                + "\n\n## Structured Task Memory\n"
+                + rendered
+                + "\n\nStructured Task Memory is persistent working state that "
+                "may come from before a context compression. Follow the latest "
+                "pending steps, decisions and test status; if they conflict "
+                "with current real tool results, trust the real results."
+            )
+        return self._system
+
     def _full_messages(self) -> list[dict]:
-        return [{"role": "system", "content": self._system}] + self.messages
+        return [{"role": "system", "content": self._effective_system()}] + self.messages
 
     def _tool_schemas(self) -> list[dict]:
         return [t.schema() for t in self.tools]
@@ -166,6 +190,7 @@ class Agent:
             "max_rounds": self.max_rounds,
             "input_len": len(user_input),
             "input_hash": TraceRedactor.content_hash(user_input),
+            "memory_enabled": self.structured_memory_enabled,
         }
         if self.trace.content_enabled:
             agent_meta["input_preview"] = TraceRedactor.redact_text(
@@ -174,11 +199,28 @@ class Agent:
         self._trace_event("agent_start", metadata=agent_meta)
         self.messages.append({"role": "user", "content": user_input})
 
-        try:
+        # Structured Task Memory: one memory per chat (per user task).
+        # objective is initialized from the user input and is immutable.
+        if self.structured_memory_enabled:
+            self.memory = StructuredTaskMemory(objective=user_input)
+            self._last_memory_revision = 0
+
+        def _maybe_compress() -> None:
             self.context.maybe_compress(
                 self.messages, self.llm, trace_round=self._round,
-                system_prompt=self._system, tools=self._tool_schemas(),
+                system_prompt=self._effective_system(),
+                tools=self._tool_schemas(),
+                memory=self.memory,
             )
+            if self.memory is not None and self.memory.revision != self._last_memory_revision:
+                self._trace_event(
+                    "memory_update",
+                    metadata={**self.memory.trace_metadata(), "source": "context_summary"},
+                )
+                self._last_memory_revision = self.memory.revision
+
+        try:
+            _maybe_compress()
 
             for _ in range(self.max_rounds):
                 self._round += 1
@@ -216,10 +258,7 @@ class Agent:
                     })
 
                 # compress if tool outputs are big
-                self.context.maybe_compress(
-                    self.messages, self.llm, trace_round=self._round,
-                    system_prompt=self._system, tools=self._tool_schemas(),
-                )
+                _maybe_compress()
                 self._trace_event("round_end")
 
             self._trace_event("agent_end", status="max_rounds")
@@ -476,6 +515,26 @@ class Agent:
             output_hash=TraceRedactor.content_hash(result),
             output_preview=output_preview,
         )
+        # Tool-derived memory: successful read/edit/write maintain the
+        # deterministic files_read / files_modified state.
+        if (
+            self.memory is not None
+            and status == "ok"
+            and tc.name in ("read_file", "edit_file", "write_file")
+        ):
+            safe = safe_tool_metadata(tc.name, tc.arguments)
+            file_path = safe.get("file_path")
+            changed = False
+            if file_path:
+                if tc.name == "read_file":
+                    changed = self.memory.record_read(str(file_path))
+                else:
+                    changed = self.memory.record_modified(str(file_path))
+            if changed:
+                self._trace_event(
+                    "memory_update",
+                    metadata={**self.memory.trace_metadata(), "source": "tool"},
+                )
         if status == "error":
             self._trace_event(
                 "error",

@@ -14,7 +14,7 @@ CoreCoder implements the same idea in 3 layers:
 
 from __future__ import annotations
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .llm import LLM
@@ -100,13 +100,16 @@ class ContextManager:
         trace_round: int | None = None,
         system_prompt: str = "",
         tools: list[dict] | None = None,
+        memory: Any | None = None,
     ) -> bool:
         """Apply compression layers as needed. Returns True if any happened.
 
         Thresholds are judged on the full estimated context
         (messages + system prompt + active tool schemas), re-estimated after
         every layer so the next layer only fires when the estimate is still
-        above its threshold.
+        above its threshold. When ``memory`` (StructuredTaskMemory) is given,
+        L2/L3 use the same summary call to also extract a structured memory
+        patch — no extra LLM call.
         """
         est = estimate_context_tokens(messages, system_prompt, tools)
         current = est["estimated_context_tokens"]
@@ -124,7 +127,8 @@ class ContextManager:
         # Layer 2: LLM-powered summarization of old turns
         if current > self._summarize_at and len(messages) > 10:
             before = current
-            if self._summarize_old(messages, llm, keep_recent=8):
+            if self._summarize_old(messages, llm, keep_recent=8, memory=memory,
+                                   trace_round=trace_round):
                 compressed = True
                 est = estimate_context_tokens(messages, system_prompt, tools)
                 current = est["estimated_context_tokens"]
@@ -133,7 +137,7 @@ class ContextManager:
         # Layer 3: hard collapse - last resort
         if current > self._collapse_at and len(messages) > 4:
             before = current
-            self._hard_collapse(messages, llm)
+            self._hard_collapse(messages, llm, memory=memory, trace_round=trace_round)
             compressed = True
             est = estimate_context_tokens(messages, system_prompt, tools)
             current = est["estimated_context_tokens"]
@@ -196,7 +200,8 @@ class ContextManager:
         return changed
 
     def _summarize_old(self, messages: list[dict], llm: LLM | None,
-                       keep_recent: int = 8) -> bool:
+                       keep_recent: int = 8, memory: Any | None = None,
+                       trace_round: int | None = None) -> bool:
         """Layer 2: Summarize old conversation, keep recent messages intact."""
         if len(messages) <= keep_recent:
             return False
@@ -204,7 +209,7 @@ class ContextManager:
         old = messages[:-keep_recent]
         tail = messages[-keep_recent:]
 
-        summary = self._get_summary(old, llm)
+        summary, patch = self._get_summary(old, llm, memory, trace_round)
 
         messages.clear()
         messages.append({
@@ -216,12 +221,16 @@ class ContextManager:
             "content": "Got it, I have the context from our earlier conversation.",
         })
         messages.extend(tail)
+        if memory is not None and patch is not None:
+            memory.apply_patch(patch)
         return True
 
-    def _hard_collapse(self, messages: list[dict], llm: LLM | None):
+    def _hard_collapse(self, messages: list[dict], llm: LLM | None,
+                       memory: Any | None = None,
+                       trace_round: int | None = None):
         """Layer 3: Emergency compression. Keep only last 4 messages + summary."""
         tail = messages[-4:] if len(messages) > 4 else messages[-2:]
-        summary = self._get_summary(messages[:-len(tail)], llm)
+        summary, patch = self._get_summary(messages[:-len(tail)], llm, memory, trace_round)
 
         messages.clear()
         messages.append({
@@ -233,35 +242,67 @@ class ContextManager:
             "content": "Context restored. Continuing from where we left off.",
         })
         messages.extend(tail)
+        if memory is not None and patch is not None:
+            memory.apply_patch(patch)
 
-    def _get_summary(self, messages: list[dict], llm: LLM | None) -> str:
-        """Generate summary via LLM or fallback to extraction."""
+    def _get_summary(self, messages: list[dict], llm: LLM | None,
+                     memory: Any | None = None,
+                     trace_round: int | None = None) -> tuple[str, dict | None]:
+        """Generate summary via LLM or fallback to extraction.
+
+        Returns (summary_text, memory_patch_or_None). When memory is enabled,
+        the SAME LLM call is asked to return JSON {summary, memory} and the
+        patch is applied by the caller. On parse failure the full model output
+        is used as the plain summary and memory stays untouched (the failure
+        is counted).
+        """
         flat = self._flatten(messages)
+        summary_prompt = (
+            "Compress this conversation into a brief summary. "
+            "Preserve: file paths edited, key decisions made, "
+            "errors encountered, current task state. "
+            "Drop: verbose command output, code listings, "
+            "redundant back-and-forth."
+        )
+        if memory is not None:
+            # Same single call: plain summary + structured memory extraction.
+            summary_prompt += (
+                "\n\nAlso extract structured task memory. Respond with JSON "
+                "exactly like: "
+                '{"summary": "<plain summary>", "memory": '
+                '{"completed_steps": [...], "pending_steps": [...], '
+                '"decisions": [...], "unresolved_errors": [...], '
+                '"test_status": "...", "next_action": "..."}}'
+            )
 
         if llm:
             try:
                 resp = llm.chat(
                     messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "Compress this conversation into a brief summary. "
-                                "Preserve: file paths edited, key decisions made, "
-                                "errors encountered, current task state. "
-                                "Drop: verbose command output, code listings, "
-                                "redundant back-and-forth."
-                            ),
-                        },
+                        {"role": "system", "content": summary_prompt},
                         {"role": "user", "content": flat[:15000]},
                     ],
                     purpose="context_summary",
                 )
-                return resp.content
+                output = resp.content
+                if memory is not None:
+                    from .memory import parse_structured_summary
+                    summary, patch = parse_structured_summary(output)
+                    if patch is None:
+                        memory.record_extract_failure()
+                        if self.trace is not None:
+                            self.trace.record(
+                                "memory_extract_failure",
+                                round=trace_round or 0,
+                                metadata={"count": memory.extract_failures},
+                            )
+                    return summary or output, patch
+                return output, None
             except Exception:
                 pass
 
-        # fallback: extract key lines
-        return self._extract_key_info(messages)
+        # fallback: extract key lines (no memory patch without an LLM)
+        return self._extract_key_info(messages), None
 
     @staticmethod
     def _flatten(messages: list[dict]) -> str:

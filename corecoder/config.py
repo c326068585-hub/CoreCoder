@@ -41,6 +41,9 @@ class Config:
     # "high"/"max" -> sent explicitly (only when thinking is enabled).
     # Set via CORECODER_REASONING_EFFORT.
     reasoning_effort: str | None = None
+    # Structured Task Memory: off by default. Enabled when
+    # CORECODER_STRUCTURED_MEMORY is "1"/"true".
+    structured_memory: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -59,6 +62,8 @@ class Config:
         effort = os.getenv("CORECODER_REASONING_EFFORT")
         if effort not in (None, "high", "max"):
             effort = None
+        mem_raw = os.getenv("CORECODER_STRUCTURED_MEMORY", "").strip().lower()
+        structured_memory = mem_raw in ("1", "true", "yes", "on")
         return cls(
             model=os.getenv("CORECODER_MODEL", "gpt-4o"),
             api_key=api_key,
@@ -69,4 +74,5 @@ class Config:
             provider=os.getenv("CORECODER_PROVIDER", "openai"),
             thinking_mode=thinking,
             reasoning_effort=effort,
+            structured_memory=structured_memory,
         )

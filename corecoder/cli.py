@@ -99,7 +99,8 @@ def main():
     trace = TraceRecorder(trace_path) if trace_path else None
 
     agent = Agent(llm=llm, tools=tools, max_context_tokens=config.max_context_tokens,
-                  approval_handler=_approval_handler, trace=trace)
+                  approval_handler=_approval_handler, trace=trace,
+                  structured_memory=config.structured_memory)
 
     # resume saved session
     if args.resume:

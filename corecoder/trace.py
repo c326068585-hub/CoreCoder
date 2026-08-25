@@ -445,6 +445,10 @@ def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
         "unique_files_read": None,
         "repeat_file_reads": None,
         "repeat_read_ratio": None,
+        "memory_enabled": False,
+        "memory_update_count": 0,
+        "memory_extract_failures": 0,
+        "memory_peak_estimated_tokens": None,
         "per_agent": None,
         "errors": {"count": 0, "by_category": {}, "first": []},
         "trace_id_conflict": False,
@@ -527,6 +531,23 @@ def summarize_trace(path: str | Path) -> dict:
     main_end = any(
         ev.get("event") == "agent_end" and ev.get("agent_id") == "main"
         for ev in events
+    )
+    # memory telemetry (numbers only)
+    memory_enabled = False
+    for ev in events:
+        if ev.get("event") == "agent_start":
+            memory_enabled = bool(ev.get("metadata", {}).get("memory_enabled", False))
+            break
+    memory_update_count = sum(1 for ev in events if ev.get("event") == "memory_update")
+    memory_extract_failures = sum(
+        1 for ev in events if ev.get("event") == "memory_extract_failure"
+    )
+    memory_peak_estimated_tokens = max(
+        (
+            int((ev.get("metadata") or {}).get("memory_estimated_tokens") or 0)
+            for ev in events if ev.get("event") == "memory_update"
+        ),
+        default=0,
     )
     if not main_start:
         # Events exist (e.g. only trace_start / llm_end / sub-agent events) but
@@ -667,6 +688,12 @@ def summarize_trace(path: str | Path) -> dict:
         "unique_files_read": unique_files_read,
         "repeat_file_reads": repeat_file_reads,
         "repeat_read_ratio": repeat_read_ratio,
+        "memory_enabled": memory_enabled,
+        "memory_update_count": memory_update_count,
+        "memory_extract_failures": memory_extract_failures,
+        "memory_peak_estimated_tokens": (
+            memory_peak_estimated_tokens if memory_enabled else None
+        ),
         "per_agent": per_agent,
         "errors": {
             "count": sum(error_categories.values()),
