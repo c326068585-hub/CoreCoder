@@ -13,6 +13,7 @@ CoreCoder implements the same idea in 3 layers:
 """
 
 from __future__ import annotations
+import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -25,14 +26,61 @@ def _approx_tokens(text: str) -> int:
     return len(text) // 3
 
 
-def estimate_tokens(messages: list[dict]) -> int:
+def _serialize_for_estimate(value) -> str:
+    """Stable serialization for token estimation (no uncontrolled str())."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _message_tokens(messages: list[dict]) -> int:
+    """Count every field of every message: role, content, tool_call_id,
+    name, tool_calls and reasoning_content — the full dynamic payload."""
     total = 0
-    for m in messages:
-        if m.get("content"):
-            total += _approx_tokens(m["content"])
-        if m.get("tool_calls"):
-            total += _approx_tokens(str(m["tool_calls"]))
+    for message in messages:
+        if not isinstance(message, dict):
+            total += _approx_tokens(_serialize_for_estimate(message))
+            continue
+        for key, value in message.items():
+            if value is None:
+                continue
+            total += _approx_tokens(_serialize_for_estimate(value))
     return total
+
+
+def estimate_tokens(messages: list[dict]) -> int:
+    """Estimate tokens for the dynamic messages of a request.
+
+    Covers the full message payload (including assistant reasoning_content),
+    so the estimate tracks what is actually sent to the model.
+    """
+    return _message_tokens(messages)
+
+
+def estimate_context_tokens(
+    messages: list[dict],
+    system_prompt: str = "",
+    tools: list[dict] | None = None,
+) -> dict:
+    """Estimate the full next-request context.
+
+    dynamic messages + system prompt + active tool schemas =
+    estimated_context_tokens. Tool schemas are passed per call so
+    MCP/progressive-disclosure schema changes are always accounted.
+    """
+    message_tokens = _message_tokens(messages)
+    system_tokens = _approx_tokens(system_prompt) if system_prompt else 0
+    tool_schema_tokens = (
+        _approx_tokens(_serialize_for_estimate(tools)) if tools else 0
+    )
+    return {
+        "message_tokens": message_tokens,
+        "system_tokens": system_tokens,
+        "tool_schema_tokens": tool_schema_tokens,
+        "estimated_context_tokens": (
+            message_tokens + system_tokens + tool_schema_tokens
+        ),
+    }
 
 
 class ContextManager:
@@ -50,9 +98,18 @@ class ContextManager:
         messages: list[dict],
         llm: LLM | None = None,
         trace_round: int | None = None,
+        system_prompt: str = "",
+        tools: list[dict] | None = None,
     ) -> bool:
-        """Apply compression layers as needed. Returns True if any compression happened."""
-        current = estimate_tokens(messages)
+        """Apply compression layers as needed. Returns True if any happened.
+
+        Thresholds are judged on the full estimated context
+        (messages + system prompt + active tool schemas), re-estimated after
+        every layer so the next layer only fires when the estimate is still
+        above its threshold.
+        """
+        est = estimate_context_tokens(messages, system_prompt, tools)
+        current = est["estimated_context_tokens"]
         compressed = False
 
         # Layer 1: snip verbose tool outputs
@@ -60,24 +117,27 @@ class ContextManager:
             before = current
             if self._snip_tool_outputs(messages):
                 compressed = True
-                current = estimate_tokens(messages)
-                self._emit_compress("tool_snip", before, current, trace_round)
+                est = estimate_context_tokens(messages, system_prompt, tools)
+                current = est["estimated_context_tokens"]
+                self._emit_compress("tool_snip", before, current, trace_round, est)
 
         # Layer 2: LLM-powered summarization of old turns
         if current > self._summarize_at and len(messages) > 10:
             before = current
             if self._summarize_old(messages, llm, keep_recent=8):
                 compressed = True
-                current = estimate_tokens(messages)
-                self._emit_compress("summarize", before, current, trace_round)
+                est = estimate_context_tokens(messages, system_prompt, tools)
+                current = est["estimated_context_tokens"]
+                self._emit_compress("summarize", before, current, trace_round, est)
 
         # Layer 3: hard collapse - last resort
         if current > self._collapse_at and len(messages) > 4:
             before = current
             self._hard_collapse(messages, llm)
             compressed = True
-            current = estimate_tokens(messages)
-            self._emit_compress("hard_collapse", before, current, trace_round)
+            est = estimate_context_tokens(messages, system_prompt, tools)
+            current = est["estimated_context_tokens"]
+            self._emit_compress("hard_collapse", before, current, trace_round, est)
 
         return compressed
 
@@ -87,16 +147,25 @@ class ContextManager:
         before_tokens: int,
         after_tokens: int,
         trace_round: int | None,
+        estimate: dict | None = None,
     ) -> None:
+        """Record a numeric-only context_compress event. Never any content:
+        no system prompt text, no tool schema text, no reasoning_content."""
         if self.trace is not None:
+            metadata = {
+                "layer": layer,
+                "max_context_tokens": self.max_tokens,
+                "estimated_tokens_before": before_tokens,
+                "estimated_tokens_after": after_tokens,
+            }
+            if estimate is not None:
+                metadata["message_tokens"] = estimate["message_tokens"]
+                metadata["system_tokens"] = estimate["system_tokens"]
+                metadata["tool_schema_tokens"] = estimate["tool_schema_tokens"]
             self.trace.record(
                 "context_compress",
                 round=trace_round or 0,
-                metadata={
-                    "layer": layer,
-                    "before_tokens": before_tokens,
-                    "after_tokens": after_tokens,
-                },
+                metadata=metadata,
             )
 
     @staticmethod

@@ -175,7 +175,10 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
 
         try:
-            self.context.maybe_compress(self.messages, self.llm, trace_round=self._round)
+            self.context.maybe_compress(
+                self.messages, self.llm, trace_round=self._round,
+                system_prompt=self._system, tools=self._tool_schemas(),
+            )
 
             for _ in range(self.max_rounds):
                 self._round += 1
@@ -213,7 +216,10 @@ class Agent:
                     })
 
                 # compress if tool outputs are big
-                self.context.maybe_compress(self.messages, self.llm, trace_round=self._round)
+                self.context.maybe_compress(
+                    self.messages, self.llm, trace_round=self._round,
+                    system_prompt=self._system, tools=self._tool_schemas(),
+                )
                 self._trace_event("round_end")
 
             self._trace_event("agent_end", status="max_rounds")
