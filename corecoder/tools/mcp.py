@@ -7,6 +7,7 @@ and wraps them as CoreCoder Tool instances. Servers are configured in
 
 import json
 import os
+import re
 import subprocess
 import sys
 import atexit
@@ -14,6 +15,21 @@ import threading
 from pathlib import Path
 
 from .base import ConcurrencyMode, Tool
+
+# Canonical tool names may only contain these characters so they stay
+# compatible with API providers that restrict tool-name characters.
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _sanitize_name(name: str) -> str:
+    """Sanitize a name to ``[A-Za-z0-9_-]`` (everything else -> ``_``).
+
+    Used for server names and for the remote part of MCP tool names when
+    building the canonical ``<server>__<tool>`` name. An empty result falls
+    back to ``"server"`` so lookups stay deterministic.
+    """
+    cleaned = _SAFE_NAME_RE.sub("_", name).strip("_")
+    return cleaned or "server"
 
 
 class MCPServer:
@@ -146,7 +162,18 @@ class MCPServer:
 
 
 class MCPTool(Tool):
-    """Wraps an MCP server tool as a CoreCoder Tool."""
+    """Wraps an MCP server tool as a CoreCoder Tool.
+
+    Identity:
+      - ``server_name``: the MCP server's config name (unsanitized).
+      - ``remote_name``: the tool's name as the MCP server knows it; this is
+        what is sent in ``tools/call`` — never the canonical name.
+      - ``canonical_name`` (also ``name``): ``<server>__<tool>``, sanitized;
+        this is what the LLM sees in the schema and what the registry uses.
+
+    ``<server>__<tool>`` makes tools with the same remote name from
+    different servers coexist (e.g. ``github__search`` / ``jira__search``).
+    """
 
     def __init__(
         self,
@@ -155,7 +182,12 @@ class MCPTool(Tool):
         concurrency_mode: ConcurrencyMode = ConcurrencyMode.EXCLUSIVE,
     ):
         self._server = server
-        self.name = tool_def["name"]
+        self.server_name = server.name
+        self.remote_name = tool_def["name"]
+        self.canonical_name = (
+            f"{_sanitize_name(self.server_name)}__{_sanitize_name(self.remote_name)}"
+        )
+        self.name = self.canonical_name
         self.description = tool_def.get("description", "")
         self.concurrency_mode = concurrency_mode
         self.parameters = tool_def.get("inputSchema", {
@@ -165,9 +197,9 @@ class MCPTool(Tool):
 
     def execute(self, **kwargs) -> str:
         try:
-            return self._server.call_tool(self.name, kwargs)
+            return self._server.call_tool(self.remote_name, kwargs)
         except Exception as e:
-            return f"Error: MCP tool '{self.name}': {e}"
+            return f"Error: MCP tool '{self.canonical_name}': {e}"
 
 
 def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
@@ -192,7 +224,7 @@ def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
         return []
 
     tools: list[Tool] = []
-    seen_names: set[str] = set()
+    seen_canonical: set[str] = set()
 
     for name, server_cfg in servers.items():
         command = server_cfg.get("command", "")
@@ -217,17 +249,22 @@ def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
             print(f"[MCP] Warning: failed to start server '{name}': {e}", file=sys.stderr)
             continue
 
+        # Within one server, two tools with the same remote name are an
+        # invalid server definition. First definition wins and the duplicate
+        # is skipped with an explicit warning — never a silent first-wins.
+        seen_remote: set[str] = set()
         for tool_def in server.tools():
             tool_name = tool_def.get("name", "")
             if not tool_name:
                 continue
-            if tool_name in seen_names:
+            if tool_name in seen_remote:
                 print(
-                    f"[MCP] Warning: tool '{tool_name}' from server '{name}' "
-                    f"conflicts with existing tool, skipping",
+                    f"[MCP] Warning: server '{name}' defines tool '{tool_name}' "
+                    "twice; keeping the first definition, skipping the duplicate",
                     file=sys.stderr,
                 )
                 continue
+            seen_remote.add(tool_name)
             configured_mode = concurrency_cfg.get(
                 tool_name, ConcurrencyMode.EXCLUSIVE.value
             )
@@ -240,7 +277,19 @@ def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
                     file=sys.stderr,
                 )
                 concurrency_mode = ConcurrencyMode.EXCLUSIVE
-            seen_names.add(tool_name)
-            tools.append(MCPTool(server, tool_def, concurrency_mode))
+
+            tool = MCPTool(server, tool_def, concurrency_mode)
+            if tool.canonical_name in seen_canonical:
+                # Cross-server canonical collision (e.g. two server names that
+                # sanitize to the same value). Deterministic: first wins.
+                print(
+                    f"[MCP] Warning: canonical tool '{tool.canonical_name}' "
+                    "already exists (server names collide after sanitization); "
+                    "skipping",
+                    file=sys.stderr,
+                )
+                continue
+            seen_canonical.add(tool.canonical_name)
+            tools.append(tool)
 
     return tools

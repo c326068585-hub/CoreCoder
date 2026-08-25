@@ -57,8 +57,8 @@ def test_mcp_read_only_tool_can_opt_in(tmp_path, monkeypatch):
 
     tools = {tool.name: tool for tool in mcp_module.load_mcp_tools(path)}
 
-    assert tools["search_documents"].concurrency_mode == ConcurrencyMode.READ_ONLY
-    assert tools["update_document"].concurrency_mode == ConcurrencyMode.EXCLUSIVE
+    assert tools["docs__search_documents"].concurrency_mode == ConcurrencyMode.READ_ONLY
+    assert tools["docs__update_document"].concurrency_mode == ConcurrencyMode.EXCLUSIVE
 
 
 def test_invalid_mcp_concurrency_mode_warns_and_falls_back(
@@ -73,7 +73,7 @@ def test_invalid_mcp_concurrency_mode_warns_and_falls_back(
     tools = {tool.name: tool for tool in mcp_module.load_mcp_tools(path)}
     warning = capsys.readouterr().err
 
-    assert tools["search_documents"].concurrency_mode == ConcurrencyMode.EXCLUSIVE
+    assert tools["docs__search_documents"].concurrency_mode == ConcurrencyMode.EXCLUSIVE
     assert "invalid concurrency mode 'parallel'" in warning
 
 

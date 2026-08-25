@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from .llm import LLM
-from .tools import ALL_TOOLS
+from .tools import DEFAULT_REGISTRY
 from .tools.base import (
     ConcurrencyMode,
     Tool,
@@ -114,13 +114,18 @@ class Agent:
             self.llm.trace_parent_agent_id = self.parent_agent_id
             self.llm.trace_parent_tool_call_id = self.parent_tool_call_id
         self.tool_context = tool_context or ToolContext.default()
-        source_tools = tools if tools is not None else ALL_TOOLS
+        source_tools = tools if tools is not None else DEFAULT_REGISTRY.all_tools()
         self.tools = [tool.with_context(self.tool_context) for tool in source_tools]
+        # Active tool collection: the single source of truth for what the
+        # model sees each round (system-prompt inventory + tools parameter).
+        # Phase 3B keeps ALL tools active (built-ins + MCP). A later phase may
+        # replace this with a filtered working set without touching the loop.
+        self.active_tools = self.tools
         self.messages: list[dict] = []
         self.context = ContextManager(max_tokens=max_context_tokens, trace=self.trace)
         self.max_rounds = max_rounds
         self._round = 0
-        self._system = system_prompt(self.tools, cwd=self.tool_context.cwd)
+        self._system = system_prompt(self.active_tools, cwd=self.tool_context.cwd)
         self._approval_handler = approval_handler
         self._approval_lock = threading.Lock()
         self._scheduler_stats = SchedulerStats()
@@ -172,7 +177,7 @@ class Agent:
         return [{"role": "system", "content": self._effective_system()}] + self.messages
 
     def _tool_schemas(self) -> list[dict]:
-        return [t.schema() for t in self.tools]
+        return [t.schema() for t in self.active_tools]
 
     def chat(
         self,

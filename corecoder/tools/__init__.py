@@ -1,4 +1,9 @@
-"""Tool registry."""
+"""Tool registry and built-in tool collection.
+
+Built-in tools are registered under their plain names (namespace = implicit).
+MCP tools are loaded lazily from the user config and registered under
+canonical namespaced names (``<server>__<tool>``).
+"""
 
 from .bash import BashTool
 from .read import ReadFileTool
@@ -7,7 +12,9 @@ from .edit import EditFileTool
 from .glob_tool import GlobTool
 from .grep import GrepTool
 from .agent import AgentTool
+from .registry import ToolRegistry
 
+# Built-in tools in the canonical order the model sees them.
 ALL_TOOLS = [
     BashTool(),
     ReadFileTool(),
@@ -18,27 +25,26 @@ ALL_TOOLS = [
     AgentTool(),
 ]
 
+# The process-wide registry: built-ins are always present; MCP tools are
+# loaded lazily (and exactly once) from the user config on first request.
+DEFAULT_REGISTRY = ToolRegistry()
+for _tool in ALL_TOOLS:
+    DEFAULT_REGISTRY.register(_tool)
+
 
 def get_tool(name: str):
-    """Look up a built-in tool by name."""
-    for t in ALL_TOOLS:
-        if t.name == name:
-            return t
-    return None
+    """Look up a tool (built-in or MCP) by its registry name.
+
+    Backed by DEFAULT_REGISTRY; built-in lookups behave exactly as before.
+    """
+    return DEFAULT_REGISTRY.get(name)
 
 
 def get_all_tools():
-    """Return all available tools, including MCP-discovered ones.
+    """Return all available tools: built-ins + MCP-discovered ones.
 
-    ALL_TOOLS is kept stable (7 built-in tools) so existing tests pass
-    unchanged. MCP tools are loaded on demand when the agent starts.
+    Backed by DEFAULT_REGISTRY (MCP loads lazily, exactly once). Built-in
+    names are unchanged; MCP tools use canonical ``<server>__<tool>`` names.
     """
-    tools = list(ALL_TOOLS)
-    try:
-        from .mcp import load_mcp_tools
-        mcp_tools = load_mcp_tools()
-        tools.extend(mcp_tools)
-    except Exception as e:
-        import sys
-        print(f"[MCP] Warning: {e}", file=sys.stderr)
-    return tools
+    DEFAULT_REGISTRY.load_mcp()
+    return DEFAULT_REGISTRY.all_tools()
