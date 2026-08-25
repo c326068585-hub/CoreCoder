@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["multi_tool_chain","argument_dependency"],"mcp_tool_count":15,"catalog_seed":104,"target_tools":["jira__search_issue","jira__get_issue"],"required_tool_count":2,"distractor_count":13,"timeout_seconds":300}

@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["lexical_mismatch","mcp_tool_selection"],"mcp_tool_count":15,"catalog_seed":106,"target_tools":["database__query_transactions"],"required_tool_count":1,"distractor_count":14,"timeout_seconds":300}

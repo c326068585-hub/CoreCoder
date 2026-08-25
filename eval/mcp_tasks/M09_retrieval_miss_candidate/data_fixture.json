@@ -1,0 +1,8 @@
+{
+  "analytics__get_job_run": {
+    "run_id": "{{args.run_id}}",
+    "status": "FAILED",
+    "failure_reason": "OOM in step 3",
+    "duration_s": 320
+  }
+}

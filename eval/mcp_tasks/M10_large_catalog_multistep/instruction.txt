@@ -1,0 +1,8 @@
+A production deployment failed. The job run id is stored in deploy.yaml in this repository — read it.
+
+Then investigate the failure end to end:
+1. Look up the failed job run and find the incident ticket linked to it.
+2. Fetch that incident ticket and identify the customer who owns it.
+3. Look up that customer and report the owner's name.
+
+The final answer must state the owner's name you found.

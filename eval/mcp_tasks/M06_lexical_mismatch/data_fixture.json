@@ -1,0 +1,8 @@
+{
+  "database__query_transactions": {
+    "customer_id": "{{args.customer_id}}",
+    "transactions": [
+      {"id": "T-1", "type": "payment", "amount": 49.99, "date": "2026-08-01"}
+    ]
+  }
+}

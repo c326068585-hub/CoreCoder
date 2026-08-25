@@ -1,0 +1,3 @@
+Find the issue about "checkout total mismatch" in project ALPHA, then fetch the full details of that issue and report its priority.
+
+The final answer must state the priority of the matching issue.

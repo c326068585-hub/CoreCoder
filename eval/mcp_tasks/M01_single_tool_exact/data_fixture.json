@@ -1,0 +1,8 @@
+{
+  "support__get_refund_status": {
+    "order_id": "{{args.order_id}}",
+    "status": "REFUNDED",
+    "amount": 129.99,
+    "settlement_date": "2026-08-20"
+  }
+}

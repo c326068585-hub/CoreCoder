@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["near_duplicate_descriptions","ranking_discrimination"],"mcp_tool_count":20,"catalog_seed":107,"target_tools":["database__get_customer_subscription"],"required_tool_count":1,"distractor_count":19,"timeout_seconds":300}

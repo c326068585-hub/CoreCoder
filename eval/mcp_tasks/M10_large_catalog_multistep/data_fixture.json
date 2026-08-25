@@ -1,0 +1,16 @@
+{
+  "analytics__get_job_run": {
+    "run_id": "{{args.run_id}}",
+    "status": "FAILED",
+    "incident_ticket": "TCK-5"
+  },
+  "support__get_ticket": {
+    "ticket_id": "{{args.ticket_id}}",
+    "summary": "Deployment incident",
+    "owner_customer_id": "CUST-9"
+  },
+  "database__query_customer": {
+    "customer_id": "{{args.customer_id}}",
+    "name": "Alex Rivera"
+  }
+}

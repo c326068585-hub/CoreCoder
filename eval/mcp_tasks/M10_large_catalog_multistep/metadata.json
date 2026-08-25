@@ -1,0 +1,1 @@
+{"difficulty":"hard","capabilities":["large_catalog","multi_step_workflow","cross_tool_dependency","builtin_mcp_hybrid"],"mcp_tool_count":50,"catalog_seed":110,"target_tools":["analytics__get_job_run","support__get_ticket","database__query_customer"],"required_tool_count":3,"distractor_count":47,"timeout_seconds":600}

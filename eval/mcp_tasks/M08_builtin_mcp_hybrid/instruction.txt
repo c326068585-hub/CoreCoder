@@ -1,0 +1,3 @@
+The repository's project.conf stores the project key used by the internal issue tracker. Read that file to learn the project key, then search the issue tracker for open issues about "checkout" in that project and report the first matching issue id.
+
+The final answer must state the issue id you found.

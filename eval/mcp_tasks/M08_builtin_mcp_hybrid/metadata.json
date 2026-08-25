@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["builtin_mcp_hybrid","workspace_read"],"mcp_tool_count":20,"catalog_seed":108,"target_tools":["jira__search_issue"],"required_tool_count":1,"distractor_count":19,"timeout_seconds":300}

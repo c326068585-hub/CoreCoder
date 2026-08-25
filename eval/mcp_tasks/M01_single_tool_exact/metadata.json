@@ -1,0 +1,1 @@
+{"difficulty":"easy","capabilities":["mcp_tool_selection","single_tool"],"mcp_tool_count":10,"catalog_seed":101,"target_tools":["support__get_refund_status"],"required_tool_count":1,"distractor_count":9,"timeout_seconds":300}

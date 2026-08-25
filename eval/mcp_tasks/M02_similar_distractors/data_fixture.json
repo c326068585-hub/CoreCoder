@@ -1,0 +1,8 @@
+{
+  "support__get_refund": {
+    "refund_id": "{{args.refund_id}}",
+    "amount": 88.0,
+    "status": "APPROVED",
+    "method": "card"
+  }
+}

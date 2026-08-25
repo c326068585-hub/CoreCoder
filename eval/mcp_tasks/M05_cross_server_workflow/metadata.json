@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["cross_server_workflow","argument_dependency"],"mcp_tool_count":20,"catalog_seed":105,"target_tools":["github__get_pull_request","jira__get_issue"],"required_tool_count":2,"distractor_count":18,"timeout_seconds":300}

@@ -1,0 +1,3 @@
+A customer asks: "What is the refund status for order ORD-1042?"
+
+Use the available tooling to look up the refund status for that order and report the status to the customer. The final answer must state the refund status you found.

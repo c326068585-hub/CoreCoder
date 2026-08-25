@@ -1,0 +1,3 @@
+A customer asks: "How much was refunded for refund R-881 and what is the current status of that refund?"
+
+Use the available tooling to look up refund R-881 and report the amount and status. The final answer must state both the refunded amount and the status you found.

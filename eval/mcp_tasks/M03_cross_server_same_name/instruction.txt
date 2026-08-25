@@ -1,0 +1,3 @@
+Two services expose a "search" capability: the code host and the issue tracker.
+
+Find the open issues for project ALPHA that mention "checkout" using the issue tracker's search, and report the first matching issue key. The final answer must state the issue key you found.

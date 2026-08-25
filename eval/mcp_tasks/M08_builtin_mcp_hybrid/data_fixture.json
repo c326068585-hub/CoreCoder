@@ -1,0 +1,7 @@
+{
+  "jira__search_issue": {
+    "issues": [
+      {"id": "ALPHA-42", "summary": "Checkout total mismatch", "status": "open"}
+    ]
+  }
+}

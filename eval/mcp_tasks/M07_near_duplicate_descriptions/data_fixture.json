@@ -1,0 +1,8 @@
+{
+  "database__get_customer_subscription": {
+    "customer_id": "{{args.customer_id}}",
+    "plan": "PRO",
+    "status": "ACTIVE",
+    "renews_on": "2026-09-01"
+  }
+}

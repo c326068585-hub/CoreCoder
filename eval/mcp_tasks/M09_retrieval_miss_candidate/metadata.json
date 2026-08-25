@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["retrieval_miss_candidate","mcp_tool_selection"],"mcp_tool_count":30,"catalog_seed":109,"target_tools":["analytics__get_job_run"],"required_tool_count":1,"distractor_count":29,"timeout_seconds":300}

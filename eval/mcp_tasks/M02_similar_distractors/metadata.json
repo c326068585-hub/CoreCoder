@@ -1,0 +1,1 @@
+{"difficulty":"easy","capabilities":["mcp_tool_selection","near_neighbor_discrimination"],"mcp_tool_count":15,"catalog_seed":102,"target_tools":["support__get_refund"],"required_tool_count":1,"distractor_count":14,"timeout_seconds":300}

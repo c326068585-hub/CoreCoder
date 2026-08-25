@@ -1,0 +1,1 @@
+{"difficulty":"medium","capabilities":["mcp_tool_selection","namespace_disambiguation"],"mcp_tool_count":12,"catalog_seed":103,"target_tools":["jira__search"],"required_tool_count":1,"distractor_count":11,"timeout_seconds":300}

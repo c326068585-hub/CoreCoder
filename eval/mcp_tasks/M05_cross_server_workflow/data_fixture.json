@@ -1,0 +1,12 @@
+{
+  "github__get_pull_request": {
+    "number": "{{args.pull_number}}",
+    "title": "Fix checkout totals",
+    "ticket_id": "JIRA-77"
+  },
+  "jira__get_issue": {
+    "id": "{{args.issue_id}}",
+    "summary": "Checkout total mismatch",
+    "status": "IN_PROGRESS"
+  }
+}

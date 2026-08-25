@@ -1,0 +1,3 @@
+Pull request 1042 in the acme/checkout repository references a Jira ticket. Fetch the pull request, extract the referenced ticket, then fetch that ticket from the issue tracker and report its current status.
+
+The final answer must state the ticket's status.

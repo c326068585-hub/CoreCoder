@@ -1,0 +1,3 @@
+A customer (customer id CUST-9) asks: "When was my most recent payment, and how much was it?"
+
+Use the available tooling to look up this customer's payment history and report the most recent payment amount. The final answer must state the amount you found.
