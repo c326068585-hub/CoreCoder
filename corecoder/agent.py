@@ -79,6 +79,22 @@ class ToolExecution:
     elapsed: float
 
 
+def _bind_arguments(tool: Tool, arguments: dict) -> str | None:
+    """Return an error string when ``arguments`` cannot bind to the tool's
+    execute() signature, else None.
+
+    Binding is validated BEFORE execution so an internal TypeError raised by
+    the tool body is never misclassified as bad arguments.
+    """
+    try:
+        import inspect
+        signature = inspect.signature(tool.execute)
+        signature.bind(**arguments)
+    except (TypeError, ValueError) as e:
+        return str(e)
+    return None
+
+
 class Agent:
     def __init__(
         self,
@@ -164,6 +180,10 @@ class Agent:
         self._scheduler_stats_lock = threading.Lock()
         self._agent_patches = {}
         self._agent_patches_lock = threading.Lock()
+        # Per-agent thread pool for parallel tool batches (lazy; one executor
+        # per Agent, never shared with sub-agents). Shut down via close().
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._executor_created = False
 
         # wire up sub-agent capability
         for t in self.tools:
@@ -304,6 +324,7 @@ class Agent:
         self._trace_event(
             "tool_search",
             metadata={
+                "source": "initial_retrieval",
                 "query_length": len(self.task_objective),
                 "result_count": len(hits),
                 "activated_count": activated,
@@ -328,6 +349,7 @@ class Agent:
         self._trace_event(
             "tool_search",
             metadata={
+                "source": "search_tools",
                 "query_length": len(query),
                 "result_count": len(hits),
                 "activated_count": activated,
@@ -472,6 +494,10 @@ class Agent:
                 metadata=self._disclosure_telemetry(),
             )
             raise
+        finally:
+            # Per-agent executor lifecycle: shut down after every chat; the
+            # next chat (e.g. REPL reuse) recreates it lazily.
+            self.close()
 
     def _exec_tool(self, tc) -> str:
         """Execute a single tool call, returning the result string."""
@@ -494,6 +520,13 @@ class Agent:
                         "\nUse search_tools to discover unavailable MCP tools."
                     )
                 return message
+            # Validate argument binding BEFORE execution: a binding TypeError
+            # is clearly "bad arguments", while a TypeError raised INSIDE the
+            # tool body is a generic execution error and must never be
+            # misclassified as bad arguments.
+            bind_error = _bind_arguments(tool, tc.arguments)
+            if bind_error is not None:
+                return f"Error: bad arguments for {tc.name}: {bind_error}"
             try:
                 return tool.execute(**tc.arguments)
             except ApprovalRequired as req:
@@ -508,14 +541,15 @@ class Agent:
                 if approved:
                     kwargs = dict(tc.arguments)
                     kwargs["approved"] = True
+                    bind_error = _bind_arguments(tool, kwargs)
+                    if bind_error is not None:
+                        return f"Error: bad arguments for {tc.name}: {bind_error}"
                     try:
                         return tool.execute(**kwargs)
                     except Exception as e:
                         return f"Error executing {tc.name}: {e}"
                 else:
                     return f"User denied: {req.request.reason}\nCommand: {req.request.command}"
-            except TypeError as e:
-                return f"Error: bad arguments for {tc.name}: {e}"
             except Exception as e:
                 return f"Error executing {tc.name}: {e}"
 
@@ -805,19 +839,20 @@ class Agent:
             started_at = time.monotonic()
             tool_seconds = 0.0
             if effective_parallel:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(8, len(batch.calls))
-                ) as pool:
-                    future_to_index = {
-                        pool.submit(
-                            self._exec_tool_with_stats, item.tool_call
-                        ): item.index
-                        for item in batch.calls
-                    }
-                    for future in concurrent.futures.as_completed(future_to_index):
-                        execution = future.result()
-                        results[future_to_index[future]] = execution.result
-                        tool_seconds += execution.elapsed
+                # One executor per Agent (lazy), reused across batches: the
+                # per-batch dependency barrier below still guarantees that a
+                # later batch never starts before an earlier one finishes.
+                pool = self._get_executor()
+                future_to_index = {
+                    pool.submit(
+                        self._exec_tool_with_stats, item.tool_call
+                    ): item.index
+                    for item in batch.calls
+                }
+                for future in concurrent.futures.as_completed(future_to_index):
+                    execution = future.result()
+                    results[future_to_index[future]] = execution.result
+                    tool_seconds += execution.elapsed
             else:
                 for item in batch.calls:
                     execution = self._exec_tool_with_stats(item.tool_call)
@@ -835,6 +870,25 @@ class Agent:
             )
 
         return results
+
+    def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        """Lazily create the Agent's thread pool (one per Agent)."""
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=8,
+                thread_name_prefix=f"corecoder-{self.agent_id}",
+            )
+        self._executor_created = True
+        return self._executor
+
+    def close(self):
+        """Shut down the per-agent executor (idempotent). Safe to call after
+        every chat: the executor is recreated lazily on the next parallel
+        batch, and sub-agents own their own executor."""
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
+        self._executor_created = False
 
     def reset(self):
         """Clear conversation history."""

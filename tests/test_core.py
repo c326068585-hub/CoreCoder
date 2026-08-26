@@ -132,24 +132,24 @@ def test_cost_estimation_unknown_model():
     assert llm.estimated_cost is None
 
 
-# --- Changed files tracking ---
+# --- Changed files tracking (per-agent ToolContext) ---
 
 def test_edit_tracks_changed_files(tmp_path):
-    from corecoder.tools.edit import _changed_files
-    _changed_files.clear()
-    edit = get_tool("edit_file")
-    path = tmp_path / "sample.py"
-    path.write_text("aaa\nbbb\n")
-    edit.execute(file_path=str(path), old_string="aaa", new_string="zzz")
-    assert any(str(path) in p for p in _changed_files)
-    _changed_files.clear()
+    from corecoder.tools.context import ToolContext
+    from corecoder.tools.edit import EditFileTool
+    (tmp_path / "sample.py").write_text("aaa\nbbb\n")
+    context = ToolContext(tmp_path)
+    EditFileTool().with_context(context).execute(
+        file_path="sample.py", old_string="aaa", new_string="zzz"
+    )
+    assert any(str(tmp_path / "sample.py") in p for p in context.changed_files)
 
 
 def test_write_tracks_changed_files(tmp_path):
-    from corecoder.tools.edit import _changed_files
-    _changed_files.clear()
-    write = get_tool("write_file")
-    path = tmp_path / "tracked.txt"
-    write.execute(file_path=str(path), content="tracked\n")
-    assert any("tracked" not in p and path.name in p for p in _changed_files) or len(_changed_files) > 0
-    _changed_files.clear()
+    from corecoder.tools.context import ToolContext
+    from corecoder.tools.write import WriteFileTool
+    context = ToolContext(tmp_path)
+    WriteFileTool().with_context(context).execute(
+        file_path="tracked.txt", content="tracked\n"
+    )
+    assert any("tracked" in p for p in context.changed_files)

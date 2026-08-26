@@ -460,6 +460,8 @@ def _empty_summary(trace_id: str | None, malformed: int = 0) -> dict:
         "tool_search_results_total": 0,
         "tool_search_misses": 0,
         "mcp_tools_activated": 0,
+        "mcp_initial_retrieval_count": 0,
+        "legacy_total_search_operations": 0,
         "mcp_working_set_peak": None,
         "mcp_active_tool_count_peak": None,
         "per_agent": None,
@@ -580,11 +582,22 @@ def summarize_trace(path: str | Path) -> dict:
     tool_search_results_total = 0
     tool_search_misses = 0
     mcp_tools_activated = 0
+    mcp_initial_retrieval_count = 0
+    legacy_total_search_operations = 0
     working_set_sizes: list[int] = []
     for ev in events:
         if ev.get("event") != "tool_search":
             continue
         meta = ev.get("metadata") or {}
+        legacy_total_search_operations += 1
+        if meta.get("source") == "initial_retrieval":
+            # Internal initial Top-K seeding is NOT a model tool call: it is
+            # reported separately so tool_search_calls only counts real
+            # search_tools executions.
+            mcp_initial_retrieval_count += 1
+            continue
+        # search_tools executions (legacy events without a source are
+        # treated as search_tools for backward compatibility).
         tool_search_calls += 1
         tool_search_results_total += int(meta.get("result_count") or 0)
         tool_search_misses += int(bool(meta.get("miss")))
@@ -756,6 +769,8 @@ def summarize_trace(path: str | Path) -> dict:
         "tool_search_results_total": tool_search_results_total,
         "tool_search_misses": tool_search_misses,
         "mcp_tools_activated": mcp_tools_activated,
+        "mcp_initial_retrieval_count": mcp_initial_retrieval_count,
+        "legacy_total_search_operations": legacy_total_search_operations,
         "mcp_working_set_peak": mcp_working_set_peak,
         "mcp_active_tool_count_peak": mcp_active_tool_count_peak,
         "per_agent": per_agent,

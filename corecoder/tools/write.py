@@ -2,7 +2,6 @@
 
 from pathlib import Path
 from .base import ConcurrencyMode, Tool, filesystem_resource
-from .edit import _changed_files
 
 
 class WriteFileTool(Tool):
@@ -35,7 +34,6 @@ class WriteFileTool(Tool):
             p = self.resolve_path(file_path)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content)
-            _changed_files.add(str(p))
             self.context.changed_files.add(str(p))
             n_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
             return f"Wrote {n_lines} lines to {file_path}"

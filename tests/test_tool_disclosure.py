@@ -410,10 +410,32 @@ def test_telemetry_progressive(tmp_path):
     assert s["mcp_registry_tool_count"] == len(mcp)
     assert s["mcp_top_k"] == 4
     assert s["mcp_working_set_max"] == 12
-    assert s["tool_search_calls"] >= 1  # initial retrieval counts as a search
+    # tool_search_calls counts real search_tools executions only (the model
+    # called it once); initial retrieval is reported separately
+    assert s["tool_search_calls"] == 1
+    assert s["mcp_initial_retrieval_count"] == 1
+    assert s["legacy_total_search_operations"] == 2
     assert s["mcp_tools_activated"] >= 1
     assert s["mcp_working_set_peak"] is not None and s["mcp_working_set_peak"] >= 1
     assert s["mcp_active_tool_count_peak"] == s["mcp_working_set_peak"]
+
+
+def test_telemetry_initial_hit_no_fallback_search(tmp_path):
+    # Initial retrieval finds the target; the model never calls search_tools.
+    mcp = catalog_tools(10, seed=101, required=["support__get_refund_status"])
+    trace = TraceRecorder(tmp_path / "t.jsonl")
+    llm = ScriptedLLM([("support__get_refund_status", {"order_id": "ORD-1042"})])
+    agent = Agent(llm=llm, tools=ALL_TOOLS + mcp, max_context_tokens=8192,
+                  tool_context=ToolContext(ROOT),
+                  tool_disclosure="progressive", mcp_top_k=8, mcp_working_set_max=12,
+                  trace=trace)
+    agent.chat("What is the refund status for order ORD-1042?")
+    s = summarize_trace(tmp_path / "t.jsonl")
+    assert s["mcp_initial_retrieval_count"] == 1
+    assert s["tool_search_calls"] == 0          # no fallback search used
+    assert s["mcp_tools_activated"] == 0        # activation came from initial Top-K
+    assert s["mcp_initial_selected_count"] == 8
+    assert s["legacy_total_search_operations"] == 1
 
 
 def test_telemetry_all_mode(tmp_path):
@@ -424,6 +446,7 @@ def test_telemetry_all_mode(tmp_path):
     s = summarize_trace(tmp_path / "t.jsonl")
     assert s["tool_disclosure_mode"] == "all"
     assert s["tool_search_calls"] == 0
+    assert s["mcp_initial_retrieval_count"] == 0
     assert s["mcp_tools_activated"] == 0
     assert s["mcp_active_tool_count_peak"] == len(mcp)
 

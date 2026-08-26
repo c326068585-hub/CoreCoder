@@ -11,9 +11,6 @@ from pathlib import Path
 
 from .base import ConcurrencyMode, Tool, filesystem_resource
 
-# track files changed this session for /diff
-_changed_files: set[str] = set()
-
 
 class EditFileTool(Tool):
     name = "edit_file"
@@ -71,7 +68,6 @@ class EditFileTool(Tool):
 
             new_content = content.replace(old_string, new_string, 1)
             p.write_text(new_content)
-            _changed_files.add(str(p))
             self.context.changed_files.add(str(p))
 
             # generate a unified diff so the user/LLM can see exactly what changed
