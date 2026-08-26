@@ -259,6 +259,32 @@ def test_effective_system_includes_pending_steps():
     assert "Structured Task Memory" not in off._effective_system()
 
 
+def _grouped_conversation(groups: int = 4, tools_per_group: int = 2) -> list[dict]:
+    """A realistic multi-turn tool-call conversation: each assistant
+    tool-call turn is followed by its tool results (atomic groups)."""
+    msgs = [{"role": "user", "content": "u" * 100}]
+    call_id = 0
+    for _ in range(groups):
+        ids = [f"t{call_id + i}" for i in range(tools_per_group)]
+        call_id += tools_per_group
+        msgs.append({
+            "role": "assistant",
+            "content": "working",
+            "reasoning_content": "hidden chain",
+            "tool_calls": [
+                {"id": tid, "type": "function",
+                 "function": {"name": "tool", "arguments": "{}"}}
+                for tid in ids
+            ],
+        })
+        for tid in ids:
+            msgs.append({
+                "role": "tool", "tool_call_id": tid,
+                "content": ("b" * 80 + "\n") * 25,
+            })
+    return msgs
+
+
 def test_l2_summary_survives_and_patches_memory():
     summary_response = LLMResponse(
         content=json.dumps({
@@ -272,10 +298,7 @@ def test_l2_summary_survives_and_patches_memory():
 
     m = StructuredTaskMemory(objective="long task")
     ctx = ContextManager(max_tokens=2000, trace=None)
-    msgs = [{"role": "user", "content": "u" * 100}] + [
-        {"role": "tool", "tool_call_id": f"t{i}", "content": ("b" * 80 + "\n") * 25}
-        for i in range(12)
-    ]
+    msgs = _grouped_conversation()
     ctx.maybe_compress(msgs, llm, memory=m)
 
     assert m.pending_steps == ["next step"]
@@ -322,10 +345,7 @@ def test_context_accounting_includes_memory_tokens():
 
 def test_no_extra_llm_call_off_vs_on_same_fixture():
     """Memory ON must not add LLM calls in the same compression fixture."""
-    fixture = [{"role": "user", "content": "u" * 100}] + [
-        {"role": "tool", "tool_call_id": f"t{i}", "content": ("b" * 80 + "\n") * 25}
-        for i in range(12)
-    ]
+    fixture = _grouped_conversation()
 
     summary_text = "plain summary"
     off_log = []

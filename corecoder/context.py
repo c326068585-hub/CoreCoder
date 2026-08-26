@@ -199,15 +199,43 @@ class ContextManager:
             changed = True
         return changed
 
+    @staticmethod
+    def _complete_suffix(messages: list[dict], max_messages: int
+                         ) -> tuple[list[dict], list[dict]]:
+        """Split ``messages`` into ``(before, keep)`` without splitting
+        assistant(tool_calls)+tool-result groups.
+
+        ``keep`` is the last up-to ``max_messages`` messages, expanded
+        backward so it never STARTS with a tool result whose assistant
+        tool-call message was cut. A suffix that starts at an assistant
+        tool-call message automatically includes every following tool
+        result (they are contiguous), so groups stay atomic: a retained
+        tool result always has its assistant turn present, and a retained
+        assistant tool-call turn always keeps its reasoning_content and
+        tool results.
+        """
+        if max_messages < 1:
+            max_messages = 1
+        keep = messages[-max_messages:]
+        start = len(messages) - len(keep)
+        while keep and keep[0].get("role") == "tool" and start > 0:
+            start -= 1
+            keep = messages[start:]
+        return messages[:start], keep
+
     def _summarize_old(self, messages: list[dict], llm: LLM | None,
                        keep_recent: int = 8, memory: Any | None = None,
                        trace_round: int | None = None) -> bool:
-        """Layer 2: Summarize old conversation, keep recent messages intact."""
+        """Layer 2: Summarize old conversation, keep recent messages intact.
+
+        The retained tail never splits a tool-call group, and no synthetic
+        assistant turn is injected (a fabricated assistant message without
+        reasoning_content breaks thinking-mode providers' replay contract).
+        """
         if len(messages) <= keep_recent:
             return False
 
-        old = messages[:-keep_recent]
-        tail = messages[-keep_recent:]
+        old, tail = self._complete_suffix(messages, keep_recent)
 
         summary, patch = self._get_summary(old, llm, memory, trace_round)
 
@@ -215,10 +243,6 @@ class ContextManager:
         messages.append({
             "role": "user",
             "content": f"[Context compressed - conversation summary]\n{summary}",
-        })
-        messages.append({
-            "role": "assistant",
-            "content": "Got it, I have the context from our earlier conversation.",
         })
         messages.extend(tail)
         if memory is not None and patch is not None:
@@ -228,18 +252,21 @@ class ContextManager:
     def _hard_collapse(self, messages: list[dict], llm: LLM | None,
                        memory: Any | None = None,
                        trace_round: int | None = None):
-        """Layer 3: Emergency compression. Keep only last 4 messages + summary."""
-        tail = messages[-4:] if len(messages) > 4 else messages[-2:]
-        summary, patch = self._get_summary(messages[:-len(tail)], llm, memory, trace_round)
+        """Layer 3: Emergency compression. Keep a bounded, structurally
+        complete tail (atomic tool-call groups) + summary.
+
+        No synthetic assistant message is inserted: after the reset the
+        conversation is ``[user summary, ...complete groups]``, which is a
+        legal replay for OpenAI-style and thinking-mode providers.
+        """
+        max_keep = 4 if len(messages) > 4 else 2
+        old, tail = self._complete_suffix(messages, max_keep)
+        summary, patch = self._get_summary(old, llm, memory, trace_round)
 
         messages.clear()
         messages.append({
             "role": "user",
             "content": f"[Hard context reset]\n{summary}",
-        })
-        messages.append({
-            "role": "assistant",
-            "content": "Context restored. Continuing from where we left off.",
         })
         messages.extend(tail)
         if memory is not None and patch is not None:
