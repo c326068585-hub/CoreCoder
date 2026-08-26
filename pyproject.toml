@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "corecoder"
 version = "0.3.0"
-description = "Minimal AI coding agent (~1400 LoC) inspired by Claude Code. Works with any LLM. (formerly NanoCoder)"
+description = "A lightweight AI coding agent harness for tool orchestration, observability, context management and MCP tool scaling. Based on he-yufeng/CoreCoder."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

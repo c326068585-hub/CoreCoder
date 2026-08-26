@@ -1,325 +1,244 @@
 # CoreCoder
 
-> Formerly **NanoCoder** — renamed to avoid confusion with [Nano-Collective/nanocoder](https://github.com/Nano-Collective/nanocoder). All links from the old repo redirect here automatically.
+> A lightweight **AI coding agent harness** for tool orchestration, observability,
+> context management and MCP tool scaling.
 
+CoreCoder 是一个面向 AI Coding Agent 的轻量级 Harness，重点探索**工具调度（Tool Scheduling）、Trace / Eval、Context Engineering 与 MCP Tool Scaling**。它不是一个"开箱即用的生产级 Claude Code 替代品"，而是一个结构清晰、可读、可扩展的工程化基线——适合阅读源码、做实验、以及在此基础上构建自己的 Agent 能力。
 
-[![PyPI](https://img.shields.io/pypi/v/corecoder)](https://pypi.org/project/corecoder/)
-[![Python](https://img.shields.io/badge/python-3.10+-blue)](https://python.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://github.com/he-yufeng/CoreCoder/actions/workflows/ci.yml/badge.svg)](https://github.com/he-yufeng/CoreCoder/actions)
-
-[中文](README_CN.md) | [English](README.md) | [Claude Code Architecture Deep Dive (7 articles)](article/)
-
-> This is a fork of [he-yufeng/CoreCoder](https://github.com/he-yufeng/CoreCoder) with two additions: **human-in-the-loop approval** for dangerous shell commands, and an **8-task evaluation framework** with automated scoring (100% pass rate on DeepSeek-Chat). See [Additions in This Fork](#additions-in-this-fork) below.
-
-**512,000 lines of TypeScript → ~1,400 lines of Python.**
-
-I spent two days reverse-engineering the leaked Claude Code source — all half a million lines. Then I stripped it down to the load-bearing walls and rebuilt them in Python. The result: **every key architectural pattern from Claude Code, in a codebase you can read in one sitting.**
-
-CoreCoder is not another AI coding tool. It's a **blueprint** — the [nanoGPT](https://github.com/karpathy/nanoGPT) of coding agents. Read it, fork it, build your own.
+**Attribution**：本项目基于开源项目 [he-yufeng/CoreCoder](https://github.com/he-yufeng/CoreCoder) 进行二次开发。原始的 Agent Loop 与基础工具实现来自上游；本仓库在此之上进行了 Harness Engineering 增强（工具调度、Trace/Eval、上下文计量、MCP 传输加固、渐进式工具披露等），并附带对应实验证据。
 
 ---
 
-```
-$ corecoder -m kimi-k2.5
+## 核心能力
 
-You > read main.py and fix the broken import
-
-  > read_file(file_path='main.py')
-  > edit_file(file_path='main.py', ...)
-
---- a/main.py
-+++ b/main.py
-@@ -1 +1 @@
--from utils import halper
-+from utils import helper
-
-Fixed: halper → helper.
-```
-
-## What You Get
-
-Claude Code's 512K lines distilled into ~1,400 lines across 7 patterns that actually matter:
-
-| Pattern | Claude Code | CoreCoder |
-|---|---|---|
-| Search-and-replace editing (unique match + diff) | FileEditTool | `tools/edit.py` — 70 lines |
-| Parallel tool execution | StreamingToolExecutor (530 lines) | `agent.py` — ThreadPool |
-| 3-layer context compression | HISTORY_SNIP → Microcompact → CONTEXT_COLLAPSE | `context.py` — 145 lines |
-| Sub-agent with isolated context | AgentTool (1,397 lines) | `tools/agent.py` — 50 lines |
-| Dangerous command blocking | BashTool (1,143 lines) | `tools/bash.py` — 95 lines |
-| Session persistence | QueryEngine (1,295 lines) | `session.py` — 65 lines |
-| Dynamic system prompt | prompts.ts (914 lines) | `prompt.py` — 35 lines |
-
-Every pattern is a real, runnable implementation — not a diagram or a blog post.
-
-## Additions in This Fork
-
-This fork adds two production-grade features on top of the original CoreCoder:
-
-### Human-in-the-Loop Approval
-
-Dangerous shell commands no longer silently block. The Bash tool raises `ApprovalRequired`, the Agent layer catches it and delegates to a configurable handler, and the CLI prompts the user for confirmation. API / one-shot modes auto-deny by default, keeping backward compatibility.
-
-| Mode | Behavior |
-|------|----------|
-| Interactive REPL | Prompts user y/N |
-| One-shot (`-p`) | Auto-deny (same as original) |
-| Library (`Agent(...)`) | Custom callback via `approval_handler` |
-
-### Evaluation Framework (`eval/`)
-
-A 13-task benchmark suite with automated scoring: 8 basic tasks and 5 advanced
-tasks covering cross-file root-cause analysis, silent logic errors, ambiguous
-business symptoms, compatibility-preserving refactors, and regression-test
-design. Each task has isolated setup files, natural-language instructions,
-metadata, and a deterministic judge script. The runner copies setup to a temp
-directory, invokes `corecoder -p`, then scores the result.
-
-```
-eval/
-├── runner.py                     # Automated runner + report generator
-└── tasks/
-    ├── 001_fix_broken_import/    # Import name typo
-    ├── 002_fix_type_error/       # str + int concatenation
-    ├── 003_fix_missing_return/   # Missing return statement
-    ├── 004_refactor_move_function/ # Cross-file function move
-    ├── 005_add_new_function/     # Implement missing function
-    ├── 006_write_tests/          # Write pytest cases
-    ├── 007_fix_off_by_one/       # Index boundary error
-    ├── 008_fix_dict_key/         # Wrong dictionary key name
-    ├── 009_cross_file_root_cause/ # Trace a failure across modules
-    ├── 010_silent_pricing_bug/   # Wrong result without an exception
-    ├── 011_vague_notification_bug/ # Business symptom, no file hint
-    ├── 012_compatible_module_split/ # Refactor with legacy API compatibility
-    └── 013_fix_with_regression_test/ # Fix plus a protective test
-```
-
-The historical DeepSeek-Chat result was **8/8 basic tasks passed (100%), avg
-8.6s per task**. The five advanced tasks are new and have no published model
-result yet.
-
-Judges may return either the legacy `(passed, reason)` tuple or a structured
-score with `functional_correctness`, `regression_safety`, `change_scope`, and
-`test_quality`. Reports show both the normalized total score and scoring
-coverage, so dimensions that a legacy judge does not evaluate are not silently
-treated as zero or awarded invented points. Task `006_write_tests` is the first
-native structured-judge example; the other original tasks remain compatible
-through the legacy adapter.
-
-Run it:
-```bash
-python eval/runner.py -m deepseek-chat          # all 8 tasks
-python eval/runner.py -m deepseek-chat -t 001   # single task
-python eval/runner.py -m deepseek-chat --repeats 3 --json-output eval-results.json
-```
-
-Repeated runs report success rate, average score, P50/P95 elapsed time, and
-failure-type distribution. JSON output includes the model parameters, Python
-and platform versions, Git commit (or deterministic source hash), every attempt,
-and the aggregate summary. Prompt/completion tokens and estimated cost remain
-`null` until the CLI exposes machine-readable usage; the runner does not infer
-them from terminal text.
-
-## Install
-
-```bash
-pip install corecoder
-```
-
-Pick your model — any OpenAI-compatible API works. You can `export` env vars or drop a `.env` file in your project root:
-
-```bash
-# Kimi K2.5
-export OPENAI_API_KEY=your-key OPENAI_BASE_URL=https://api.moonshot.ai/v1
-corecoder -m kimi-k2.5
-
-# Claude Opus 4.6 (via OpenRouter)
-export OPENAI_API_KEY=your-key OPENAI_BASE_URL=https://openrouter.ai/api/v1
-corecoder -m anthropic/claude-opus-4-6
-
-# OpenAI GPT-5
-export OPENAI_API_KEY=sk-...
-corecoder -m gpt-5
-
-# DeepSeek V3
-export OPENAI_API_KEY=sk-... OPENAI_BASE_URL=https://api.deepseek.com
-corecoder -m deepseek-chat
-
-# Qwen 3.5
-export OPENAI_API_KEY=sk-... OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-corecoder -m qwen-max
-
-# Ollama (local)
-export OPENAI_API_KEY=ollama OPENAI_BASE_URL=http://localhost:11434/v1
-corecoder -m qwen3:32b
-
-# One-shot mode
-corecoder -p "add error handling to parse_config()"
-```
-
-### Non-OpenAI providers (Bedrock, Vertex, Cohere, …)
-
-For providers without an OpenAI-compatible endpoint, install the optional LiteLLM extra:
-
-```bash
-pip install 'corecoder[litellm]'
-
-export CORECODER_PROVIDER=litellm
-export CORECODER_MODEL=anthropic/claude-3-haiku   # any LiteLLM model string
-export ANTHROPIC_API_KEY=sk-ant-...
-corecoder
-```
-
-LiteLLM routes through to 100+ providers (Bedrock, Vertex AI, Cohere, Groq, Replicate, Anyscale, etc.) using one model-string convention. The default `openai` backend is unchanged.
+- **Agent Loop** — `user → LLM(tools) → tool calls → execute → append results → next round`（`max_rounds=50`）
+- **Conflict-aware Tool Scheduler** — READ_ONLY / RESOURCE_WRITE / EXCLUSIVE 三态并发模型 + 资源重叠检测
+- **Trace / Observability** — append-only JSONL，隐私优先（默认只记 hash 与数字指标）
+- **Context Engineering** — 全请求上下文计量 + 三层压缩（50/70/90%）+ 工具调用组结构完整性
+- **MCP Progressive Disclosure** — Registry → Lexical Search → Top-K → Working Set → active_tools
+- **Multi-model** — OpenAI SDK / LiteLLM，DeepSeek V4 thinking（reasoning_content replay）+ cache-aware 计费
 
 ## Architecture
 
-The whole thing fits in your head:
+```mermaid
+flowchart TD
+    U[User Task] --> R[Agent Runtime]
 
-```
-corecoder/
-├── cli.py            REPL + commands               226 lines
-├── agent.py          Agent loop + parallel tools    142 lines
-├── llm.py            Streaming client + retry       156 lines
-├── context.py        3-layer compression            196 lines
-├── approval.py       Human-in-the-loop approval      24 lines
-├── session.py        Save/resume                     68 lines
-├── prompt.py         System prompt                   33 lines
-├── config.py         Env config                      55 lines
-└── tools/
-    ├── bash.py       Shell + safety + cd tracking   118 lines
-    ├── edit.py       Search-replace + diff            85 lines
-    ├── read.py       File reading                     53 lines
-    ├── write.py      File writing                     36 lines
-    ├── glob_tool.py  File search                      47 lines
-    ├── grep.py       Content search                   78 lines
-    ├── agent.py      Sub-agent spawning               58 lines
-    └── mcp.py        MCP client (stdio/JSON-RPC)      82 lines
-```
+    subgraph R [Agent Runtime]
+        CM[Context Manager<br/>full-request accounting<br/>50/70/90 compression]
+        TR[Trace Recorder<br/>JSONL · privacy-first]
+        TS[Tool Scheduler<br/>READ_ONLY / RESOURCE_WRITE / EXCLUSIVE<br/>ResourceRef overlap · per-agent executor]
+        SM[Structured Memory<br/>experimental · default OFF]
+    end
 
-## Use as a Library
+    R --> AT[Active Tools]
+    AT --> B[Built-ins<br/>bash · read_file · write_file · edit_file<br/>glob · grep · agent]
+    AT --> MCP[ MCP Progressive Disclosure ]
+    subgraph MCP [MCP Progressive Disclosure]
+        REG[ToolRegistry<br/>server__tool namespace]
+        IDX[Lexical ToolSearchIndex]
+        WS[Bounded Working Set]
+    end
+    MCP --> STDIO[stdio JSON-RPC 2.0<br/>request-id routing · timeout<br/>typed errors · resource metadata]
 
-```python
-from corecoder import Agent, LLM
-
-llm = LLM(model="kimi-k2.5", api_key="your-key", base_url="https://api.moonshot.ai/v1")
-agent = Agent(llm=llm)
-response = agent.chat("find all TODO comments in this project and list them")
+    R --> G[LLM Gateway<br/>OpenAI / LiteLLM]
+    G --> TC[Tool Calls]
+    TC --> TS
 ```
 
-## Add Your Own Tools (~20 lines)
+调度语义：无冲突调用进入同一 batch 并行（如 `read a.txt` + `read b.txt`）；资源冲突与 EXCLUSIVE 调用形成 barrier（如 `write a.txt` 后 `read a.txt` 串行）；`bash` / 未知工具保守 EXCLUSIVE。
 
-```python
-from corecoder.tools.base import Tool
+## Quick Start
 
-class HttpTool(Tool):
-    name = "http"
-    description = "Fetch a URL."
-    parameters = {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
-
-    def execute(self, url: str) -> str:
-        import urllib.request
-        return urllib.request.urlopen(url).read().decode()[:5000]
+```bash
+pip install -e .            # or: pip install corecoder
 ```
 
-### Safe Tool Concurrency
+配置模型（任意 OpenAI-compatible API，或通过 LiteLLM 接入其支持的提供商）：
 
-CoreCoder runs consecutive built-in read-only calls (`read_file`, `glob`, and
-`grep`) in parallel. File writes, shell commands, sub-agents, and unknown tools
-are serial barriers. Tool results are always returned to the model in its
-original call order. The CLI prints a `parallel batch (N tools)` marker whenever
-more than one tool is actually dispatched concurrently.
+```bash
+export OPENAI_API_KEY=sk-...                 # 不要提交真实 key
+export OPENAI_BASE_URL=https://api.deepseek.com
+export CORECODER_MODEL=deepseek-v4-flash
 
-`/scheduler` reports batch counts, conflicts, per-tool failures and timings,
-plus estimated time saved by parallel execution compared with running the same
-tool calls serially.
+# 交互式 REPL
+corecoder
 
-File tools also declare normalized read/write resources. The scheduler detects
-read-write, write-read, and write-write overlap, including a directory search
-overlapping a nested file. Resource writes run in parallel by default when the
-scheduler can prove they do not overlap. Same-resource access, shell commands,
-sub-agents, and unknown tools remain serial barriers.
+# 单次执行
+corecoder -p "read src/main.py and fix the broken import"
+```
 
-MCP tools are exclusive by default. A server configuration may explicitly mark
-tools that are guaranteed not to mutate state as read-only:
+可选 MCP 配置（`~/.corecoder/mcp.json`）：
 
 ```json
 {
   "mcpServers": {
-    "documents": {
-      "command": "document-mcp-server",
-      "args": [],
+    "docs": {
+      "command": "python",
+      "args": ["-m", "your_mcp_server"],
+      "timeout": 30,
       "tool_concurrency": {
         "search_documents": "read_only",
-        "get_document": "read_only",
         "update_document": "exclusive"
+      },
+      "tool_resources": {
+        "read_doc":  {"reads":  [{"namespace": "filesystem", "argument": "path"}]},
+        "update_doc": {"writes": [{"namespace": "filesystem", "argument": "path"}]}
       }
     }
   }
 }
 ```
 
-Only `read_only` and `exclusive` are accepted. Missing or invalid values fall
-back to `exclusive`. The current stdio client serializes calls within one MCP
-server connection, so this opt-in primarily enables concurrency across separate
-servers; it also prepares the scheduler for future multiplexed transports.
+`corecoder` 命令来自 `pyproject.toml` 的 `[project.scripts]`（`corecoder.cli:main`）。
 
-## Commands
+## Tool Scheduler
+
+`ConcurrencyMode` 三态：
+
+| Mode | 语义 |
+|---|---|
+| `READ_ONLY` | 可与其他 READ_ONLY 并行（`read_file` / `glob` / `grep`） |
+| `RESOURCE_WRITE` | 资源不重叠时可并行（`write_file` / `edit_file`） |
+| `EXCLUSIVE` | 严格串行 barrier（`bash` / `agent` / 未配置的 MCP 工具） |
+
+- `ResourceRef` 归一化资源并检测 read×write / write×write 重叠；filesystem 命名空间支持**递归目录**语义（目录读与嵌套写冲突）。
+- 执行顺序保持模型调用顺序；同一 batch 内并行、batch 之间串行（conflict barrier）。
+- 每 Agent 一个 `ThreadPoolExecutor`（惰性创建、`chat()` 结束时关闭），不跨 batch 复用提交。
+- MCP 工具默认 EXCLUSIVE；可通过 `tool_resources` 声明参数派生的资源元数据，声明缺失/解析失败时保守回退 EXCLUSIVE。
+
+示例：
 
 ```
-/model           Show current model
-/model <name>    Switch model mid-conversation
-/compact         Compress context (like Claude Code's /compact)
-/tokens          Token usage + cost estimate
-/scheduler       Tool scheduler diagnostics
-/diff            Show files modified this session
-/save            Save session to disk
-/sessions        List saved sessions
-/reset           Clear history
-quit             Exit
+read a.txt  +  read b.txt   → 并行
+write a.txt +  read a.txt   → 冲突，串行
+bash(...)   +  任意调用      → EXCLUSIVE barrier
 ```
 
-Saved session IDs are sanitized before they become filenames, so resume data stays inside `~/.corecoder/sessions`.
+## Trace / Observability
 
-## How It Compares
+append-only JSONL（`trace_id` / `agent_id` / `parent_agent_id` / `seq`），事件覆盖：agent 生命周期、round、LLM 调用、scheduler batch、tool start/end、approval、context compression、tool search、error/retry、memory/working-set 更新。
 
-|  | Claude Code | Claw-Code | Aider | CoreCoder |
-|---|---|---|---|---|
-| Code | 512K lines (closed) | 100K+ lines | 50K+ lines | **~1,400 lines** |
-| Models | Anthropic only | Multi | Multi | **Any OpenAI-compatible** |
-| Readable? | No | Hard | Medium | **One afternoon** |
-| Purpose | Use it | Use it | Use it | **Understand it, build yours** |
+**隐私优先**：默认不记录用户原始 prompt、源码正文、tool 输出与 `reasoning_content`——只记 hash 与数字指标；正文仅在显式开启 content tracing 时以 redacted preview 形式记录。本实现**不是** OpenTelemetry-compatible。
 
-## The Deep Dive
+## Eval
 
-I wrote [7 articles](article/) breaking down Claude Code's architecture — the agent loop, tool system, context compression, streaming executor, multi-agent, and 44 hidden feature flags. If you want to understand *why* CoreCoder is designed this way, start there.
+| 套件 | 内容 |
+|---|---|
+| **Coding Eval** | 20 个 repository-level 任务（debugging、multi-file feature、long-horizon、context pressure、tool error recovery、refactor、API migration 等），deterministic judge + 结构化维度评分 |
+| **MCP Eval** | 10 个 deterministic tool-selection 任务（M01–M10）：near-neighbor 区分、跨 server 同名、多工具链、lexical mismatch、built-in+MCP 混合、50-tool 压力 |
 
-## FAQ
+Judge 均为 deterministic：reference trajectory 必须 PASS、adversarial trajectory 必须 FAIL，无 LLM-as-Judge。
 
-**Does CoreCoder support Skills / Subagents / MCP?**
+## Evidence Highlights
 
-Sub-agents (agent spawning) and MCP (Model Context Protocol over stdio/JSON-RPC) are both supported. Skills are not included — they are an upper-layer feature that you can add yourself. See the [architecture articles](article/) for how Claude Code implements them.
+**Coding baseline**（真实运行，20 任务 × 3 repeats = 60 runs）：60/60 valid traces，100% trace completeness，100% exact cost-accounting coverage；scheduler 遥测：44/60 attempts 观察到并行执行，15/20 任务实际使用并行 batch。
 
-Sub-agent calls support `mode="read_only"` for independent analysis. Read-only
-sub-agents receive only read-safe tools and may execute concurrently; the
-default `mode="standard"` retains the normal tool set and remains exclusive in
-the shared workspace. Parallel write sub-agents are intentionally not enabled
-until isolated workspaces and patch integration are available.
+**MCP scaling**（50 MCP tools @ 8K budget，真实 acceptance run 的静态工具上下文重建）：
 
-## Related Projects
+| 指标 | ALL | Progressive |
+|---|---:|---:|
+| Active MCP tools | 50 | 8 |
+| Tool schema tokens | 7,492 | 2,456 |
+| System inventory tokens | 2,633 | 1,129 |
+| Combined static | 10,125 | 3,585 |
 
-- **[CodeJoust](https://github.com/he-yufeng/CodeJoust)** — a CLI arena that races Claude Code, aider, Codex, and Gemini (Cursor + OpenHands next) on the same bug in isolated git worktrees, scores by tests+cost+diff+time, hands you the winning patch. If you ever wondered *which* AI coding CLI is actually better for your task, CodeJoust answers it empirically.
-- **[AnyCoder](https://github.com/he-yufeng/AnyCoder)** — a practical terminal AI coding agent built on the same architecture as CoreCoder but with litellm, session persistence, and 100+ model support. Use this one if you want a tool; use CoreCoder if you want to read source.
-- **[LiteBench](https://github.com/he-yufeng/LiteBench)** — one-command LLM / agent benchmark. Ships 7 built-in tasks (HumanEval/GSM8K/MMLU/...) and YAML-defined custom tasks, with a single-file HTML dashboard.
-- **[RepoWiki](https://github.com/he-yufeng/RepoWiki)** — open-source DeepWiki alternative. `pip install repowiki`, one command to turn any local or GitHub repo into a wiki with dependency graph, architecture diagram, and LLM-generated module pages.
+**Reduction：64.6%（combined static）**。*脚注：这是 active tool static-context reduction，不是完整 end-to-end token/cost reduction；未声称正式统计 benchmark。*
+
+**Acceptance smoke**（真实 DeepSeek v4-flash，各 1 次）：M01 progressive **PASS**、M09 progressive **PASS**、M10 progressive **PASS**（M10 ALL 在同一预算下因超大静态上下文触发压缩并超时——正是 Progressive Disclosure 要解决的场景）。
+
+## Progressive Disclosure
+
+```
+ToolRegistry → Lexical ToolSearchIndex → Initial Top-K → bounded Working Set → active_tools
+```
+
+- 7 个 core built-ins **永远可见**（bash/read_file/write_file/edit_file/glob/grep/agent）。
+- MCP 工具量小或静态开销低于预算比例（默认 `max_context × 20%`）→ **fast path 全部注入**；否则按任务目标做 initial Top-K（默认 8）。
+- 模型缺工具时可调用 `search_tools(query)` → 命中加入 working set → **下一轮 schemas 真实可见**（激活语义有集成测试）。
+- **system tool inventory 与 LLM tools schemas 始终来自同一个 active tool collection**；working set 有界（默认 12），已成功使用的工具优先保留。
+- 默认 `CORECODER_TOOL_DISCLOSURE=all`（兼容优先）；Progressive 为可选模式。
+
+## Context Engineering
+
+- **Full-request Context Accounting**：`system prompt + messages + tool schemas + reasoning_content` 全部计入（不是只算 messages）。
+- 三层压缩：50% → tool output trimming；70% → LLM summary；90% → hard collapse。
+- **Tool-call group structural integrity**：`assistant(tool_calls) + 对应 tool results` 作为 atomic group 压缩，杜绝 dangling tool results；压缩不注入合成 assistant 回合（修复了 DeepSeek thinking-mode 下的 `reasoning_content` replay 400）。
+- Thinking provider：`reasoning_content` 只参与 context accounting / replay，**不写入 Trace / summary / memory**。
+
+## Structured Memory
+
+**Experimental · Default OFF**。实现过 bounded pinned structured memory（≤768 estimated tokens、Agent-local），并做了同 commit paired ablation。**当前设计未在预注册的 pressure subset 上证明成功率收益（OFF 8/12 vs ON 7/12，verdict: NEGATIVE），因此默认关闭**。这是工程实验，不是 production feature win。详见 [docs/EVALUATION.md](docs/EVALUATION.md)。
+
+## Project Structure
+
+```
+corecoder/
+  agent.py            Agent loop + scheduler + tool dispatch
+  context.py          Full-request accounting + 3-layer compression + group integrity
+  trace.py            JSONL trace recorder + privacy-first summarize
+  memory.py           Structured Task Memory (experimental, off by default)
+  llm.py              OpenAI SDK / LiteLLM gateway + cache-aware pricing
+  tools/
+    registry.py       ToolRegistry (built-in + MCP, canonical names)
+    search.py         Lexical ToolSearchIndex (deterministic ranking)
+    working_set.py    Bounded agent-local MCP working set
+    search_tools.py   search_tools internal capability (progressive mode)
+    mcp.py            stdio JSON-RPC transport + typed errors + resource metadata
+eval/
+  runner.py           Coding eval runner + reports
+  tasks/              001–020 coding tasks
+  mcp_runner.py       MCP eval runner (isolated config/HOME)
+  mcp_tasks/          M01–M10 tool-selection tasks
+tests/                465 automated tests (含真实 stdio subprocess MCP integration)
+```
+
+## Configuration
+
+| Env | 默认 | 说明 |
+|---|---|---|
+| `CORECODER_MODEL` | gpt-4o | 模型名 |
+| `CORECODER_MAX_CONTEXT` | 128000 | 上下文预算（压缩阈值基准） |
+| `CORECODER_MAX_TOKENS` | 4096 | 单次响应上限 |
+| `CORECODER_TEMPERATURE` | 0.0 | 采样温度 |
+| `CORECODER_THINKING_MODE` / `CORECODER_REASONING_EFFORT` | provider default | DeepSeek thinking |
+| `CORECODER_STRUCTURED_MEMORY` | 0 | 1/true 启用（experimental） |
+| `CORECODER_TOOL_DISCLOSURE` | all | `all` \| `progressive` |
+| `CORECODER_MCP_TOP_K` | 8 | 初始 Top-K（1–20） |
+| `CORECODER_MCP_WORKING_SET_MAX` | 12 | working set 上限 |
+| `CORECODER_MCP_DISCLOSURE_BUDGET_RATIO` | 0.20 | fast-path 预算比例 |
+| `CORECODER_TRACE_FILE` | — | JSONL trace 输出路径 |
+
+## Design Trade-offs
+
+1. **Lexical retrieval instead of embeddings** — deterministic、零额外模型成本；语义召回受限。
+2. **MCP 未配置默认 EXCLUSIVE** — 正确性优先；并发度更低（不猜测工具是否只读）。
+3. **Structured Memory 默认 OFF** — 实验未证明收益（NEGATIVE ablation）。
+4. **Progressive Disclosure 默认 all** — 兼容优先；Progressive 作为显式可选模式。
+
+## Known Limitations
+
+- MCP server 的 cwd 可能在 Agent `cd` 后与 workspace 分叉。
+- Tool retrieval 仅 lexical（无 embedding / BM25 / 学习排序）。
+- MCP Eval 是 synthetic environment（非真实第三方 MCP server 全行为）。
+- 尚未跑完整统计性的 ALL-vs-Progressive 正式 benchmark（仅 acceptance smoke + deterministic 单元证据）。
+- Structured Memory 为 experimental 且默认关闭。
+
+## Docs
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 详细调用链（Agent Loop / Scheduler / Context / MCP / Trace / Sub-Agent）
+- [docs/EVALUATION.md](docs/EVALUATION.md) — 实验记录与证据分类（deterministic vs real-model）
+- [docs/RESUME_EVIDENCE.md](docs/RESUME_EVIDENCE.md) — 面试可追溯证据（Claim → Evidence → Commit）
+
+## Tests
+
+```
+python -m pytest tests/ -q
+465 passed
+```
+
+465 项自动化测试，其中包含真实 stdio subprocess 的 MCP transport integration tests。
 
 ## License
 
-MIT. Fork it, learn from it, ship something better. A mention of this project is appreciated.
-
----
-
-Built by **[Yufeng He](https://github.com/he-yufeng)** · Agentic AI Researcher @ Moonshot AI (Kimi)
-
-[Claude Code Source Analysis — 170K+ reads, 6000 bookmarks on Zhihu](https://zhuanlan.zhihu.com/p/1898797658343862272)
+MIT（基于 [he-yufeng/CoreCoder](https://github.com/he-yufeng/CoreCoder) 二次开发；上游 LICENSE 保留）。
