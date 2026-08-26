@@ -26,7 +26,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .base import ConcurrencyMode, Tool
+from .base import ConcurrencyMode, ResourceRef, Tool, filesystem_resource
 
 # Canonical tool names may only contain these characters so they stay
 # compatible with API providers that restrict tool-name characters.
@@ -323,6 +323,7 @@ class MCPTool(Tool):
         server: MCPServer,
         tool_def: dict,
         concurrency_mode: ConcurrencyMode = ConcurrencyMode.EXCLUSIVE,
+        resource_config: dict | None = None,
     ):
         self._server = server
         self.server_name = server.name
@@ -337,6 +338,59 @@ class MCPTool(Tool):
             "type": "object",
             "properties": {},
         })
+        # Optional resource metadata: {"reads": [...], "writes": [...]} where
+        # each entry is {"namespace": "filesystem", "argument": "<arg>"}.
+        # Absent/malformed metadata never loosens the default EXCLUSIVE mode.
+        self._resource_config = resource_config or {}
+
+    # -- resource metadata -------------------------------------------------
+
+    def _resolve_resource(self, spec: dict, arguments: dict) -> ResourceRef | None:
+        """Resolve one resource spec against the call arguments.
+
+        Returns None (conservative: caller falls back to EXCLUSIVE) when the
+        spec is malformed, the argument is missing, or resolution raises.
+        """
+        try:
+            namespace = str(spec.get("namespace", "filesystem"))
+            argument = spec.get("argument")
+            if not argument:
+                return None
+            value = arguments.get(argument)
+            if value is None:
+                return None
+            if namespace == "filesystem":
+                return filesystem_resource(str(value))
+            return ResourceRef(namespace, str(value))
+        except Exception:
+            return None
+
+    def concurrency_mode_for(self, arguments: dict) -> ConcurrencyMode:
+        """Configured mode, downgraded to EXCLUSIVE when any declared
+        resource cannot be resolved for this call (never parallelize a
+        side-effecting MCP tool on incomplete metadata)."""
+        base = self.concurrency_mode
+        if base == ConcurrencyMode.EXCLUSIVE:
+            return ConcurrencyMode.EXCLUSIVE
+        for kind in ("reads", "writes"):
+            for spec in (self._resource_config.get(kind) or []):
+                if self._resolve_resource(spec, arguments) is None:
+                    return ConcurrencyMode.EXCLUSIVE
+        return base
+
+    def _resources(self, arguments: dict, kind: str) -> set[ResourceRef]:
+        refs: set[ResourceRef] = set()
+        for spec in (self._resource_config.get(kind) or []):
+            ref = self._resolve_resource(spec, arguments)
+            if ref is not None:
+                refs.add(ref)
+        return refs
+
+    def resources_read(self, arguments: dict) -> set[ResourceRef]:
+        return self._resources(arguments, "reads")
+
+    def resources_written(self, arguments: dict) -> set[ResourceRef]:
+        return self._resources(arguments, "writes")
 
     def execute(self, **kwargs) -> str:
         """Run the remote tool. Typed transport errors become distinct
@@ -395,6 +449,18 @@ def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
             )
             concurrency_cfg = {}
 
+        # Optional per-tool resource metadata
+        # ({"tool": {"reads": [...], "writes": [...]}}). Malformed values are
+        # ignored per-tool; the tool stays EXCLUSIVE unless configured.
+        resources_cfg = server_cfg.get("tool_resources", {})
+        if not isinstance(resources_cfg, dict):
+            print(
+                f"[MCP] Warning: server '{name}' tool_resources must be an object; "
+                "ignoring resource metadata",
+                file=sys.stderr,
+            )
+            resources_cfg = {}
+
         # Per-server request timeout (seconds); invalid values fall back to
         # the module default with an explicit warning.
         timeout = server_cfg.get("timeout", MCP_DEFAULT_TIMEOUT)
@@ -443,7 +509,11 @@ def load_mcp_tools(config_path: Path | None = None) -> list[Tool]:
                 )
                 concurrency_mode = ConcurrencyMode.EXCLUSIVE
 
-            tool = MCPTool(server, tool_def, concurrency_mode)
+            tool = MCPTool(
+                server, tool_def, concurrency_mode,
+                resource_config=resources_cfg.get(tool_name)
+                if isinstance(resources_cfg.get(tool_name), dict) else None,
+            )
             if tool.canonical_name in seen_canonical:
                 # Cross-server canonical collision (e.g. two server names that
                 # sanitize to the same value). Deterministic: first wins.
